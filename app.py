@@ -20,7 +20,8 @@ if MOSTRAR_VENTAS:
 from shopify_descripciones import render_traer_descripciones
 from shopify_ventas import sincronizar_en_segundo_plano, aviso_pendiente, render_ventas_shopify
 from shopify_lista import render_lista_shopify
-from etiquetas import render_etiquetas
+from etiquetas import render_etiquetas, render_quitar_en_tienda
+from shopify_orden import ordenar_en_segundo_plano, render_orden_colecciones
 from permisos import puede
 from shopify_productos import (sincronizar_productos_en_segundo_plano, conflictos_pendientes, render_sync_productos,
                                registrar_envio, sincronizar_ficha)
@@ -101,7 +102,11 @@ def init_supabase():
 supabase = init_supabase()
 
 
-from caches import guardar_en_memoria as _guardar_en_memoria, limpiar as _limpiar_memoria
+from caches import guardar_en_memoria as _guardar_en_memoria, limpiar as _limpiar_memoria, version as _version_memoria
+
+# Lo único que usan las tarjetas y la ficha. Sin «*»: así no viaja la columna `busqueda` (casi una copia
+# de datos_json que solo sirve para buscar) y cada página pesa cerca de la mitad.
+COLS_PRODUCTO = "MODELO,datos_json,RUTA_IMAGEN"
 
 
 @_guardar_en_memoria(ttl=300)
@@ -134,7 +139,7 @@ def ultimos_productos(desde, n):
    pagina = modelos[desde:desde + n]
    if not pagina:
        return [], len(modelos)
-   resp = supabase.table("productos").select("*").in_("MODELO", pagina).execute()
+   resp = supabase.table("productos").select(COLS_PRODUCTO).in_("MODELO", pagina).execute()
    orden = {m: i for i, m in enumerate(pagina)}
    datos = sorted(resp.data or [], key=lambda r: orden.get(str(r.get("MODELO", "")).strip(), len(orden)))
    return datos, len(modelos)
@@ -179,15 +184,14 @@ def productos_sin_precio(desde, n):
    pagina = modelos[desde:desde + n]
    if not pagina:
        return [], len(modelos)
-   resp = supabase.table("productos").select("*").in_("MODELO", pagina).execute()
+   resp = supabase.table("productos").select(COLS_PRODUCTO).in_("MODELO", pagina).execute()
    orden = {m: i for i, m in enumerate(pagina)}
    datos = sorted(resp.data or [], key=lambda r: orden.get(str(r.get("MODELO", "")).strip(), len(orden)))
    return datos, len(modelos)
 
 
 
-# «Ordenar por» de Consultar / Buscar
-ORDEN_NORMAL, ORDEN_NUEVOS, ORDEN_CONSIG = "Normal", "🆕 Más nuevo a más viejo", "🤝 Consignaciones"
+# Filtro «Solo consignaciones» de Consultar / Buscar
 # Así queda la marca de consignación dentro de la columna `busqueda` (y de datos_json): sirve para filtrar
 # sin abrir cada ficha. ilike no distingue mayúsculas, así que el mismo patrón sirve para las dos columnas.
 PATRON_CONSIG = '%"consignacion": true%'
@@ -200,8 +204,11 @@ def _clave_modelo(m):
    return (int(base) if base.isdigit() else -1, str(m))
 
 
+MAX_ORDENAR = 6000          # búsquedas enormes (p. ej. «de»): se ordenan las primeras 6000 coincidencias
+
+
 def productos_por_nuevos(armar, desde, n):
-   """Página de resultados del más nuevo al más viejo. `armar(sel)` devuelve la consulta ya filtrada.
+   """Página de resultados del más nuevo al más viejo (consignaciones). `armar(sel)` devuelve la consulta ya filtrada.
    1) trae SOLO la columna MODELO de todo lo encontrado (liviano), 2) la ordena como número,
    3) trae las fichas completas solo de los 30 de esta página. Devuelve (lista, total).
    La lista de modelos se guarda 60 s para no repetirla al pasar de página."""
@@ -211,19 +218,23 @@ def productos_por_nuevos(armar, desde, n):
    if guardado and guardado[0] == clave and time.time() - guardado[1] < 60:
        modelos = guardado[2]
    else:
-       modelos, offset = [], 0
+       # De a 1000, cada vez «los que siguen después del último que llegó» (no «saltear N»)
+       modelos, ultimo = [], None
        while True:
-           filas = armar("MODELO").order("MODELO").range(offset, offset + 999).execute().data or []
+           q = armar("MODELO").order("MODELO")
+           if ultimo is not None:
+               q = q.gt("MODELO", ultimo)
+           filas = q.limit(1000).execute().data or []
            modelos += [str(f.get("MODELO", "")).strip() for f in filas]
-           if len(filas) < 1000 or offset >= 19000:
+           if len(filas) < 1000 or len(modelos) >= MAX_ORDENAR:
                break
-           offset += 1000
+           ultimo = filas[-1].get("MODELO")
        modelos.sort(key=_clave_modelo, reverse=True)
        ss["_orden_modelos"] = (clave, time.time(), modelos)
    pagina = modelos[desde:desde + n]
    if not pagina:
        return [], len(modelos)
-   resp = supabase.table("productos").select("*").in_("MODELO", pagina).execute()
+   resp = supabase.table("productos").select(COLS_PRODUCTO).in_("MODELO", pagina).execute()
    orden = {m: i for i, m in enumerate(pagina)}
    datos = sorted(resp.data or [], key=lambda r: orden.get(str(r.get("MODELO", "")).strip(), len(orden)))
    return datos, len(modelos)
@@ -1407,6 +1418,10 @@ with st.sidebar:
            st.caption(f"Productos sincronizados a las {_sync_p['hora']}")
        else:
            st.warning(f"No se pudo sincronizar productos: {_sync_p['error']}")
+   # Shopify: en las colecciones marcadas, las vendidas al fondo (revisa cada 15 min, en segundo plano)
+   _orden = ordenar_en_segundo_plano(supabase)
+   if not _orden.get("ok") and puede(user, "shopify_orden"):
+       st.warning(f"No se pudieron acomodar las colecciones de Shopify: {_orden['error']}")
 
 
 st.title("Buscador e Inventario de Productos")
@@ -1466,6 +1481,8 @@ if puede(user, "shopify_lista"):
     _nombres_tabs.append("Shopify")
 if MOSTRAR_VENTAS:
     _nombres_tabs.append("Ventas")
+if MOSTRAR_VENTAS and puede(user, "rentas"):
+    _nombres_tabs.append("Rentas")
 if MOSTRAR_VENTAS and puede(user, "resumen_mensual"):
     _nombres_tabs.append("Reportes")
 if _HAY_CAUDAL and puede(user, "caudal"):
@@ -1502,6 +1519,7 @@ tab5 = _seccion_si("Shopify")
 tab4 = _seccion_si("Ventas")
 tab_caudal = _seccion_si("Caudal")
 tab_reportes = _seccion_si("Reportes")
+tab_rentas = _seccion_si("Rentas")
 
 
 # Botón «Editar ficha» dentro de un fragmento: al tocarlo se vuelve a correr SOLO este botón (no todo app.py:
@@ -1513,7 +1531,15 @@ def _boton_editar(mod_p, pdata, etiqueta, key, ayuda=None):
 
 
 # DIÁLOGO DE EDICIÓN EN MODAL
-@st.dialog("Editar Producto Completo", width="large")
+# Al cerrarla (✕, clic afuera o ESC) la página se recarga: si se guardó algo, la tarjeta muestra lo nuevo;
+# si no, la recarga es corta porque la página sale de su memoria. (Streamlit viejo sin on_dismiss: no recarga.)
+try:
+   _dialogo_ficha = st.dialog("Editar Producto Completo", width="large", on_dismiss="rerun")
+except TypeError:
+   _dialogo_ficha = st.dialog("Editar Producto Completo", width="large")
+
+
+@_dialogo_ficha
 def modal_editar_completo(mod_p, pdata):
    st.caption(f"Gestión y edición del modelo: **{mod_p}**")
   
@@ -1549,8 +1575,26 @@ def _columnas(spec):
 _ANCHOS_LISTA = [0.9, 0.7, 3.2, 1.6, 1.3, 0.45, 0.45, 0.45, 0.45]
 
 
-def _render_lista_busqueda(productos, ventas_pag):
+def _etiqueta_renta(rentas_pag, mod_p, pdata):
+   """(«en_renta» | «futura» | None, texto) de la pieza según las rentas confirmadas (rentas.py)."""
+   try:
+       import rentas as _rentas
+       return _rentas.etiqueta(rentas_pag.get(str(mod_p).strip()), to_float(pdata.get("CANTIDAD", 1), 1.0))
+   except Exception:
+       return None, ""
+
+
+def _rentas_de_pagina(productos):
+   try:
+       import rentas as _rentas
+       return _rentas.rentas_de(supabase, [p.get("MODELO") for p in productos])
+   except Exception:
+       return {}
+
+
+def _render_lista_busqueda(productos, ventas_pag, rentas_pag=None):
    """Una fila por producto: modelo, foto chica, nombre, estado, redondeo showroom y botones de solo ícono."""
+   rentas_pag = rentas_pag or {}
    cab = _columnas(_ANCHOS_LISTA)
    for c, t in zip(cab, ["Modelo", "Foto", "Nombre", "Estado", "Redondeo showroom"]):
        c.caption(t)
@@ -1580,6 +1624,9 @@ def _render_lista_busqueda(productos, ventas_pag):
        else:
            _consig = " ".join(str(pdata.get("CONSIGNADOR") or "").split()) if pdata.get("CONSIGNACION") else ""
            c_est.markdown(":green[**Disponible**]" + (f"  \n:gray[Consig. {_consig}]" if _consig else ""))
+       _est_r, _txt_r = _etiqueta_renta(rentas_pag, mod_p, pdata)
+       if _est_r:
+           c_est.markdown((":violet" if _est_r == "en_renta" else ":blue") + f"[**{_txt_r}**]")
        _precio = to_float(pdata.get("REDONDEO_SHOWROOM", 0))
        c_pre.write(f"${_precio:,.2f}" if _precio else "—")
 
@@ -1627,7 +1674,7 @@ if tab1 is not None:
       solo_sin_precio = False
       if puede(user, "sin_precio"):
           solo_sin_precio = st.checkbox(
-              "Solo sin redondeo showroom (disponibles y reservados)", key="filtro_sin_precio",
+              "Solo sin redondeo (disponibles y reservados)", key="filtro_sin_precio",
               help="Muestra solo los productos disponibles o reservados con el REDONDEO SHOWROOM en 0 o vacío. "
                    "Al ponerle precio y guardar la ficha, el producto sale de esta lista.")
 
@@ -1635,19 +1682,19 @@ if tab1 is not None:
       c_vista, c_orden = st.columns([2, 1])
       _vista_lista = c_vista.radio("Vista", ["▦ Tarjetas", "☰ Lista"], horizontal=True, key="vista_buscar",
                                    label_visibility="collapsed") == "☰ Lista"
-      orden_buscar = c_orden.selectbox("Ordenar por", [ORDEN_NORMAL, ORDEN_NUEVOS, ORDEN_CONSIG],
-                                       key="orden_buscar", label_visibility="collapsed",
-                                       help="Normal: como siempre. Más nuevo a más viejo: el número de modelo más "
-                                            "alto primero. Consignaciones: solo las piezas en consignación, de la "
-                                            "más nueva a la más vieja. Se combina con lo que escribas arriba.")
-      solo_consig = orden_buscar == ORDEN_CONSIG
-      por_nuevos = orden_buscar in (ORDEN_NUEVOS, ORDEN_CONSIG)
+      solo_consig = c_orden.checkbox("🤝 Solo consignaciones", key="solo_consig_buscar",
+                                     help="Muestra solo las piezas en consignación, de la más nueva a la más vieja. "
+                                          "Se combina con lo que escribas arriba.")
+      orden_buscar = "consig" if solo_consig else "normal"
+      por_nuevos = solo_consig
 
       modo_rango = rango_desde.isdigit() and rango_hasta.isdigit()
       busqueda = f"{rango_desde} a {rango_hasta}" if modo_rango else busqueda_raw.strip()
       if solo_sin_precio:
           busqueda = "__sin_precio__"         # la búsqueda de texto no se usa con esta casilla
   
+      if busqueda and not modo_rango:
+          por_nuevos = True                     # toda búsqueda: del modelo más nuevo al más viejo
       if solo_sin_precio:
           solo_consig = por_nuevos = False      # «sin redondeo» ya viene del más nuevo al más viejo
       mostrar_ultimos = not busqueda and not solo_consig
@@ -1667,8 +1714,15 @@ if tab1 is not None:
           hasta = desde + tamano_pagina - 1
 
 
-          hay_exacto = False      # ¿lo buscado es justo un MODELO que existe?
-          if busqueda.isdigit() and not modo_rango and not solo_sin_precio:
+          # Memoria de la página (1 minuto): si nada cambió (misma búsqueda, orden y página, y nadie guardó nada),
+          # al tocar cualquier botón o cerrar la ficha la página se arma con lo que ya tiene, sin ir a Supabase.
+          _clave_pag = (busqueda, orden_buscar, bool(st.session_state.get("ver_parciales")), solo_sin_precio,
+                        pagina, _version_memoria())
+          _memo = st.session_state.get("_pag_memo")
+          _usar_memo = bool(_memo and _memo["clave"] == _clave_pag and time.time() - _memo["t"] < 60)
+
+          hay_exacto = _memo["hay_exacto"] if _usar_memo else False   # ¿lo buscado es justo un MODELO que existe?
+          if busqueda.isdigit() and not modo_rango and not solo_sin_precio and not _usar_memo:
               # Solo números: si existe ese MODELO exacto se muestra solo ese. Si no existe (o se pide ver
               # también los parecidos), como siempre: modelos que contienen el número o fichas que lo mencionan.
               try:
@@ -1677,13 +1731,13 @@ if tab1 is not None:
               except Exception:
                   hay_exacto = False
 
-          def armar(sel="*", vieja=None):
-              """La consulta con todos los filtros elegidos. `sel`: columnas a traer ("*" o solo "MODELO").
+          def armar(sel=COLS_PRODUCTO, vieja=None):
+              """La consulta con todos los filtros elegidos. `sel`: columnas a traer (las de la ficha o solo "MODELO").
               `vieja`: sin la columna `busqueda` (más lento, por si todavía no existe en Supabase)."""
               if vieja is None:
                   vieja = bool(st.session_state.get("_sin_col_busqueda"))
               col = "datos_json" if vieja else "busqueda"
-              q = supabase.table("productos").select(sel, count="exact" if sel == "*" else None)
+              q = supabase.table("productos").select(sel, count=None if sel == "MODELO" else "exact")
               if modo_rango:
                   q = q.gte("MODELO", rango_desde).lt("MODELO", str(int(rango_hasta) + 1))
               elif busqueda.isdigit():
@@ -1704,7 +1758,9 @@ if tab1 is not None:
 
           with st.spinner("Consultando inventario..."):
               resp, ultimo_error = None, None
-              if solo_sin_precio:
+              if _usar_memo:
+                  productos, total_coincidencias = _memo["productos"], _memo["total"]
+              elif solo_sin_precio:
                   productos, total_coincidencias = [], 0
                   try:
                       productos, total_coincidencias = productos_sin_precio(desde, tamano_pagina)
@@ -1747,6 +1803,10 @@ if tab1 is not None:
                   if productos is None:
                       st.error(f"No se pudo consultar la base de datos: {ultimo_error}")
                       productos, total_coincidencias = [], 0
+              if productos and not _usar_memo:          # solo se guarda lo que salió bien
+                  st.session_state["_pag_memo"] = {"clave": _clave_pag, "t": time.time(), "productos": productos,
+                                                   "total": total_coincidencias, "hay_exacto": hay_exacto,
+                                                   "ventas": None}
 
           if productos:
               total_paginas = max(1, ((total_coincidencias - 1) // tamano_pagina) + 1)
@@ -1799,10 +1859,17 @@ if tab1 is not None:
                       _d = {}
                   if str((_d or {}).get("DISP", (_d or {}).get("DISPONIBILIDAD", ""))).strip().lower() == "v":
                       _vendidos_pag.append(_it.get("MODELO"))
-              _ventas_pag = ventas_de_modelos(_vendidos_pag)
+              _m = st.session_state.get("_pag_memo") or {}
+              if _m.get("clave") == _clave_pag and _m.get("ventas") is not None:
+                  _ventas_pag = _m["ventas"]                     # ya estaba en la memoria de la página
+              else:
+                  _ventas_pag = ventas_de_modelos(_vendidos_pag)
+                  if _m.get("clave") == _clave_pag:
+                      _m["ventas"] = _ventas_pag
           
+              _rentas_pag = _rentas_de_pagina(productos)        # piezas en renta (una consulta, con memoria)
               if _vista_lista:
-                  _render_lista_busqueda(productos, _ventas_pag)
+                  _render_lista_busqueda(productos, _ventas_pag, _rentas_pag)
 
               for idx, item in enumerate([] if _vista_lista else productos):     # vista de tarjetas
                   mod_p = item.get("MODELO")
@@ -1848,6 +1915,10 @@ if tab1 is not None:
                           else:
                               _consig = " ".join(str(pdata.get("CONSIGNADOR") or "").split()) if pdata.get("CONSIGNACION") else ""
                               st.success("Estado: DISPONIBLE" + (f"  \n*Consignación de {_consig}*" if _consig else ""))
+                          _est_r, _txt_r = _etiqueta_renta(_rentas_pag, mod_p, pdata)
+                          if _est_r:
+                              st.info(("🎬 " if _est_r == "en_renta" else "📅 ") + _txt_r
+                                      + ("  \n*Se puede cotizar, no vender.*" if _est_r == "en_renta" else ""))
                           
                           st.write(f"*Ubicación:* {pdata.get('UBICACION', 'N/A')}")
                           st.write(f"*Categoría:* {pdata.get('CATEGORIA', 'N/A')}")
@@ -1945,12 +2016,24 @@ if tab3 is not None:
           st.divider()
           with st.container(border=True):
               render_etiquetas(supabase)
+          if puede(user, "quitar_en_tienda"):
+              with st.container(border=True):
+                  render_quitar_en_tienda(supabase, user)
+          if puede(user, "shopify_orden"):
+              with st.container(border=True):
+                  render_orden_colecciones(supabase)
 
 
 # TAB 4: VENTAS
 if tab4 is not None:
    with tab4:
        render_ventas(supabase, user)
+
+# RENTAS: cotización de renta, firma, confirmación y devolución (rentas.py)
+if tab_rentas is not None:
+   with tab_rentas:
+       import rentas as _rentas
+       _rentas.render_rentas(supabase, user)
 
 # REPORTES: resumen mensual, anual y descuentos
 if tab_reportes is not None:
