@@ -1442,6 +1442,17 @@ if puede(user, "herramientas"):
    if _avisos_shop:
        st.warning(f"{len(_avisos_shop)} venta(s) de Shopify con avisos por revisar (posible doble venta o SKU sin inventario). "
                   "Ve a «Herramientas & Scripts» → «Ventas de Shopify».")
+# Ventas con Ernesto o Viriato a las que les falta el reparto de la comisión (lo define Administración)
+if MOSTRAR_VENTAS and puede(user, "reparto_comision"):
+   try:
+       from ventas import pendientes_reparto as _pend_reparto
+       _sin_reparto = _pend_reparto(supabase)
+   except Exception:
+       _sin_reparto = []
+   if _sin_reparto:
+       st.warning(f"{len(_sin_reparto)} pedido(s) con Ernesto o Viriato sin el porcentaje de comisión: "
+                  + ", ".join(str(n) for n in _sin_reparto[:15]) + ("…" if len(_sin_reparto) > 15 else "")
+                  + ". Ve a Ventas › Pedidos, abre cada uno y completa «Reparto de la comisión».")
 # Disponibilidad distinta entre inventario y Shopify (con aviso; se resuelve en la pestaña «Shopify»)
 if puede(user, "shopify_botones"):
    try:

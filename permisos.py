@@ -38,6 +38,7 @@ PERMISOS = {
     "costos_rapidos":    (DIOS, ADMIN, CONTA, FACT),           # «⚡ Capturar costos pendientes»
     "resumen_mensual":   (DIOS, ADMIN, CONTA, FACT),
     "comisiones":        (DIOS, ADMIN, CONTA, FACT),
+    "reparto_comision":  (DIOS, ADMIN),                        # definir el % de comisión cuando participa Ernesto o Viriato (y su aviso; Claudia por la regla de abajo)
     "caudal":            (DIOS, ADMIN, CONTA, FACT),           # pestaña «Caudal» (ver, registrar y anular)
     "codigos":           (DIOS,),                              # pestaña «Códigos» de vendedores
     "casa_palacio":      (DIOS, INV, INV2, CLAU),              # Herramientas › «Casa Palacio: alta de SKUs» (Claudia solo ve esto en Herramientas)

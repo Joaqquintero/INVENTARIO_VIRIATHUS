@@ -33,6 +33,12 @@ MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio",
 ROLES_COSTOS = roles("ver_costos")
 ROLES_CANCELAR = roles("cancelar_pedidos")
 ROLES_EDITAR = roles("editar_pedidos")      # quién puede cambiar status / observaciones
+ROLES_REPARTO = roles("reparto_comision")   # definen el % cuando en la venta participa Ernesto o Viriato
+
+# Si alguno de estos participa en una venta con otros vendedores, el reparto de la comisión lo define
+# Administración (aviso amarillo hasta que lo pongan). Se compara sin acentos y sin importar mayúsculas.
+REPARTO_DIRECCION = ("ERNESTO", "VIRIATO")
+REPARTO_DESDE = "2026-12-01"                # el aviso es para pedidos desde esta fecha (no los viejos)
 ROLES_COMISIONES = roles("comisiones")
 ROLES_RESUMEN = roles("resumen_mensual")
 
@@ -806,10 +812,102 @@ def pdf_de_pedido(sb, numero, doble=False):
 
 
 # ----------------------------------------------------------------------
+# Reparto de la comisión entre vendedores
+# ----------------------------------------------------------------------
+def reparto_parejo(vendedores):
+    """Partes iguales que suman exactamente 100 (el último se lleva el redondeo): 3 → 33.33/33.33/33.34."""
+    n = len(vendedores)
+    base = round(100 / n, 2) if n else 0
+    return {v: (base if i < n - 1 else round(100 - base * (n - 1), 2)) for i, v in enumerate(vendedores)}
+
+
+def reparto_comision(vendedores, clave, actuales=None):
+    """Con 2 o más vendedores, un % por cada uno (arranca en partes iguales). Devuelve {vendedor: %};
+    con un solo vendedor devuelve None (se lleva el 100 %)."""
+    if len(vendedores) < 2:
+        return None
+    parejo = reparto_parejo(vendedores)
+    st.caption("**Reparto de la comisión** (tiene que sumar 100 %)")
+    cols = st.columns(min(len(vendedores), 4))
+    res = {}
+    for i, v in enumerate(vendedores):
+        valor = _num((actuales or {}).get(v), parejo[v]) if (actuales or {}).get(v) is not None else parejo[v]
+        res[v] = cols[i % len(cols)].number_input(
+            f"{v} (%)", min_value=0.0, max_value=100.0, value=float(valor), step=5.0, format="%.2f",
+            key=f"{clave}_{'_'.join(vendedores)}_{v}")
+    suma = round(sum(res.values()), 2)
+    if abs(suma - 100) > 0.01:
+        st.warning(f"El reparto suma {suma:g} %: tiene que sumar 100 %.")
+    return res
+
+
+def con_direccion(vendedores):
+    """¿Venta compartida en la que participa Ernesto o Viriato? (con uno solo no hay nada que repartir)"""
+    return len(vendedores) > 1 and any(any(n in _norm(v) for n in REPARTO_DIRECCION) for v in vendedores)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def pendientes_reparto(_sb):
+    """N° de pedidos (recientes, no cancelados) con Ernesto o Viriato a los que les falta el % de comisión."""
+    try:
+        filas = (_sb.table("pedido_vendedores").select("numero_pedido,vendedor,porcentaje")
+                 .gte("numero_pedido", pedido_desde()).limit(20000).execute().data or [])
+    except Exception:
+        return []                                    # todavía no se corrió el SQL del porcentaje
+    por_pedido = {}
+    for f in filas:
+        por_pedido.setdefault(f["numero_pedido"], []).append(f)
+    candidatos = [n for n, vs in por_pedido.items()
+                  if con_direccion([v["vendedor"] for v in vs]) and any(v.get("porcentaje") is None for v in vs)]
+    if not candidatos:
+        return []
+    peds = []
+    for i in range(0, len(candidatos), 200):
+        peds += (_sb.table("pedidos").select("numero_pedido,fecha,fecha_creacion,status,estado_pedido,origen")
+                 .in_("numero_pedido", candidatos[i:i + 200]).execute().data or [])
+    return sorted(p["numero_pedido"] for p in peds
+                  if str(p.get("fecha_creacion") or p.get("fecha") or "")[:10] >= REPARTO_DESDE
+                  and p.get("origen") != "historico"
+                  and "Cancelado" not in (p.get("status"), p.get("estado_pedido")))
+
+
+def _error_reparto(porcentajes):
+    if porcentajes and abs(round(sum(porcentajes.values()), 2) - 100) > 0.01:
+        return f"El reparto de la comisión suma {round(sum(porcentajes.values()), 2):g} %: tiene que sumar 100 %."
+    return None
+
+
+def _filas_vendedores(numero, vendedores, porcentajes=None):
+    filas = []
+    for v in vendedores:
+        f = {"numero_pedido": numero, "vendedor": v}
+        if porcentajes and v in porcentajes:
+            f["porcentaje"] = round(float(porcentajes[v]), 2)
+        filas.append(f)
+    return filas
+
+
+def leer_vendedores(sb, numero):
+    """[{vendedor, porcentaje}] del pedido (porcentaje None = partes iguales, o si falta la columna)."""
+    try:
+        return sb.table("pedido_vendedores").select("vendedor,porcentaje").eq("numero_pedido", numero).execute().data or []
+    except Exception:
+        return [{"vendedor": v["vendedor"], "porcentaje": None} for v in
+                (sb.table("pedido_vendedores").select("vendedor").eq("numero_pedido", numero).execute().data or [])]
+
+
+def texto_vendedores(vends):
+    """«Marina (80 %), Emilio (20 %)»; si no tienen porcentaje, solo los nombres."""
+    con_pct = len(vends) > 1 and any(v.get("porcentaje") is not None for v in vends)
+    return ", ".join(f"{v['vendedor']} ({_num(v.get('porcentaje')):g} %)" if con_pct else v["vendedor"]
+                     for v in vends) or "—"
+
+
+# ----------------------------------------------------------------------
 # Guardado
 # ----------------------------------------------------------------------
-def guardar_pedido(sb, datos, items, lineas, vendedores, pagos):
-    """Inserta pedido + detalle + vendedores + pagos. Si algo falla, borra el pedido."""
+def guardar_pedido(sb, datos, items, lineas, vendedores, pagos, porcentajes=None):
+    """Inserta pedido + detalle + vendedores (con su % de comisión) + pagos. Si algo falla, borra el pedido."""
     res = sb.table("pedidos").insert(datos).execute()
     numero = res.data[0]["numero_pedido"]
     try:
@@ -825,8 +923,13 @@ def guardar_pedido(sb, datos, items, lineas, vendedores, pagos):
             "utilidad_bruta_inv": it.get("utilidad_bruta_inv", 0.0),
             "descuento_pct": _num(it.get("descuento_pct")),
         } for i, it in enumerate(items)]).execute()
-        sb.table("pedido_vendedores").insert(
-            [{"numero_pedido": numero, "vendedor": v} for v in vendedores]).execute()
+        try:
+            sb.table("pedido_vendedores").insert(_filas_vendedores(numero, vendedores, porcentajes)).execute()
+        except Exception as ex:
+            if "porcentaje" in str(ex):
+                raise ValueError("Falta correr fecha_y_comision.sql en Supabase (columna «porcentaje» de "
+                                 "pedido_vendedores). Mientras, deja un solo vendedor o pide que lo corran.") from ex
+            raise
         if pagos:
             sb.table("pedido_pagos").insert(
                 [{**p, "numero_pedido": numero} for p in pagos]).execute()
@@ -969,9 +1072,9 @@ def _editar_entrega_facturacion(sb, ped, sel):
                 nuevos["concepto"] = f2.selectbox("CONCEPTO *", ops, index=ops.index(conc) if conc in ops else None,
                                                   key=k("concepto"), placeholder="Elegir…") or ""
                 f3, f4 = st.columns(2)
-                nuevos["telefono_facturacion"] = f3.text_input("TELÉFONO (de quien factura)",
+                nuevos["telefono_facturacion"] = f3.text_input("TELÉFONO (de quien recibirá la factura)",
                                                                value=v("telefono_facturacion"), key=k("tel_fac"))
-                nuevos["email_facturacion"] = f4.text_input("E-MAIL (de quien factura)",
+                nuevos["email_facturacion"] = f4.text_input("E-MAIL (de quien recibirá la factura)",
                                                             value=v("email_facturacion"), key=k("mail_fac"))
                 nuevos["notas_facturacion"] = st.text_input("NOTAS DE FACTURACIÓN", value=v("notas_facturacion"),
                                                             key=k("notas_fac"))
@@ -1130,6 +1233,11 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
     with c4:
         categoria = _select_con_otro("CATEGORÍA DE VENTA / PROCEDENCIA *",
                                      catalogo(sb, "categoria_venta"), k("categoria"))
+    if con_direccion(vendedores) and user.get("role") not in ROLES_REPARTO:
+        porcentajes = None
+        st.info("Participa Ernesto o Viriato: el reparto de la comisión lo define Administración después de guardar.")
+    else:
+        porcentajes = reparto_comision(vendedores, k("pct"))
 
     # Entrega y facturación: solo entran al pedido (y al PDF) si se marca el check
     req_entrega = st.checkbox("Este pedido lleva DATOS DE ENTREGA", key=k("req_ent"))
@@ -1157,8 +1265,8 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
             concepto = f2.selectbox("CONCEPTO *", CONCEPTOS_FACTURA, index=None, key=k("concepto"),
                                     placeholder="Elegir…") or ""
             f3, f4 = st.columns(2)
-            tel_fac = f3.text_input("TELÉFONO (de quien factura)", key=k("tel_fac"))
-            mail_fac = f4.text_input("E-MAIL (de quien factura)", key=k("mail_fac"))
+            tel_fac = f3.text_input("TELÉFONO (de quien recibirá la factura)", key=k("tel_fac"))
+            mail_fac = f4.text_input("E-MAIL (de quien recibirá la factura)", key=k("mail_fac"))
             notas_fac = st.text_input("NOTAS DE FACTURACIÓN", key=k("notas_fac"))
 
     # ---- Modelos ----
@@ -1391,6 +1499,8 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
             errores.append("Falta el cliente o razón social.")
         if not vendedores:
             errores.append("Elige al menos un vendedor.")
+        if _error_reparto(porcentajes):
+            errores.append(_error_reparto(porcentajes))
         if not categoria:
             errores.append("Falta la categoría de venta.")
         if not estado:
@@ -1461,7 +1571,8 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
             }
             with st.spinner("Guardando pedido..."):
                 try:
-                    numero = guardar_pedido(sb, datos, items, calc["lineas"], vendedores, pagos_validos)
+                    numero = guardar_pedido(sb, datos, items, calc["lineas"], vendedores, pagos_validos,
+                                            porcentajes)
                 except Exception as ex:
                     if "envio" in str(ex):
                         st.error("No se pudo guardar: falta la columna «envio» en la tabla pedidos de Supabase "
@@ -1846,12 +1957,13 @@ def _ir_pagina(n):
 
 def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
     items = sb.table("pedido_items").select("*").eq("numero_pedido", sel).order("id").execute().data
-    vends = sb.table("pedido_vendedores").select("vendedor").eq("numero_pedido", sel).execute().data
+    vends = leer_vendedores(sb, sel)
     pagos = sb.table("pedido_pagos").select("*").eq("numero_pedido", sel).execute().data
 
     st.markdown(f"### Pedido N° {sel} — {ped['cliente']}")
-    st.write(f"{ped['fecha']}  |  {', '.join(v['vendedor'] for v in vends) or '—'}  |  "
-             f"{ped.get('categoria_venta') or '—'}")
+    creado = str(ped.get("fecha_creacion") or "")[:10]
+    st.write(f"{ped['fecha']}{f' (creado el {creado})' if creado and creado != str(ped['fecha'])[:10] else ''}  |  "
+             f"{texto_vendedores(vends)}  |  {ped.get('categoria_venta') or '—'}")
     st.write(f"**Observaciones:** {ped.get('estado_pedido') or '—'}  |  **Status:** {ped.get('status') or '—'}")
     m1, m2, m3 = st.columns(3)
     m1.metric("TOTAL", f"${_num(ped['total']):,.2f}")
@@ -2108,6 +2220,33 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                                       f"efectivo {v_efec} · con IVA {v_con} · factura {v_fact}")
                     st.session_state["vp_msg"] = mensaje
                     st.rerun()
+
+    nombres_v = [v["vendedor"] for v in vends]
+    direccion = con_direccion(nombres_v)
+    if len(vends) > 1 and (user["role"] in ROLES_REPARTO if direccion else user["role"] in ROLES_EDITAR):
+        falta = direccion and any(v.get("porcentaje") is None for v in vends)
+        with st.expander("⚠️ Falta el reparto de la comisión" if falta else "Reparto de la comisión entre vendedores",
+                         expanded=falta):
+            nuevos_pct = reparto_comision(nombres_v, f"vp_pct_{sel}",
+                                          {v["vendedor"]: v.get("porcentaje") for v in vends})
+            q_v5, q_c5 = codigos.pedir_identidad(sb, f"vp_pct_id_{sel}")
+            if st.button("Guardar reparto", key=f"vp_pct_btn_{sel}") and (quien5 := codigos.confirmar(sb, q_v5, q_c5)):
+                if _error_reparto(nuevos_pct):
+                    st.error(_error_reparto(nuevos_pct))
+                else:
+                    try:
+                        for v, pct in nuevos_pct.items():
+                            sb.table("pedido_vendedores").update({"porcentaje": round(float(pct), 2)}) \
+                                .eq("numero_pedido", sel).eq("vendedor", v).execute()
+                    except Exception as ex:
+                        st.error("No se pudo guardar: falta correr fecha_y_comision.sql en Supabase."
+                                 if "porcentaje" in str(ex) else f"No se pudo guardar: {ex}")
+                    else:
+                        detalle = ", ".join(f"{v} {pct:g} %" for v, pct in nuevos_pct.items())
+                        codigos.registrar(sb, quien5, "Cambió reparto de comisión", "pedido", sel, detalle)
+                        pendientes_reparto.clear()
+                        st.session_state["vp_msg"] = f"Reparto de la comisión del pedido {sel}: {detalle}."
+                        st.rerun()
 
     if puede_cancelar and ped.get("estado_pedido") != "Cancelado" and ped.get("status") != "Cancelado":
         with st.expander("Cancelar este pedido"):
