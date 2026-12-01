@@ -40,6 +40,7 @@ PERMISOS = {
     "comisiones":        (DIOS, ADMIN, CONTA, FACT),
     "caudal":            (DIOS, ADMIN, CONTA, FACT),           # pestaña «Caudal» (ver, registrar y anular)
     "codigos":           (DIOS,),                              # pestaña «Códigos» de vendedores
+    "casa_palacio":      (DIOS, INV, INV2, CLAU),              # Herramientas › «Casa Palacio: alta de SKUs» (Claudia solo ve esto en Herramientas)
     "shopify_orden":     (DIOS,),                              # Herramientas › «Shopify: agotados al fondo»
     "quitar_en_tienda":  (DIOS, INV, INV2),                    # quitar piezas de «🏷 En tienda» (Herramientas › Etiquetas)
     "avisos_precio":     (DIOS, ADMIN, CONTA),                 # aviso de cambios de precio autorizados

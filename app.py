@@ -22,6 +22,7 @@ from shopify_ventas import sincronizar_en_segundo_plano, aviso_pendiente, render
 from shopify_lista import render_lista_shopify
 from etiquetas import render_etiquetas, render_quitar_en_tienda
 from shopify_orden import ordenar_en_segundo_plano, render_orden_colecciones
+from casa_palacio import render_casa_palacio
 from permisos import puede
 from shopify_productos import (sincronizar_productos_en_segundo_plano, conflictos_pendientes, render_sync_productos,
                                registrar_envio, sincronizar_ficha)
@@ -1475,7 +1476,7 @@ _bita.anotar("Encabezado y barra lateral (en cada clic)", _bita_ini, _bita.rss_m
 _nombres_tabs = ["Consultar / Buscar"]
 if puede(user, "alta_manual"):
     _nombres_tabs.append("Alta Manual")
-if puede(user, "herramientas"):
+if puede(user, "herramientas") or puede(user, "casa_palacio"):
     _nombres_tabs.append("Herramientas & Scripts")
 if puede(user, "shopify_lista"):
     _nombres_tabs.append("Shopify")
@@ -2022,6 +2023,10 @@ if tab3 is not None:
           if puede(user, "shopify_orden"):
               with st.container(border=True):
                   render_orden_colecciones(supabase)
+      # Casa Palacio: también para quien no tiene el resto de Herramientas (p. ej. Claudia)
+      if puede(user, "casa_palacio"):
+          with st.container(border=True):
+              render_casa_palacio(supabase)
 
 
 # TAB 4: VENTAS
