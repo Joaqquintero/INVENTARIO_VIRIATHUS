@@ -707,6 +707,7 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
        # La clave lleva el total: al guardar el total cambia y el campo aparece vacío otra vez
        _k_agregar = f"{prefix}_unid_agregar_{_unid_total_prev}"
        _k_original = f"{prefix}_unid_original"
+       _k_lote = f"{prefix}_costo_lote_{_unid_total_prev}"     # costo por pieza de ESTE reabasto
        # Ficha vieja de un lote (anterior a este campo): Caudal contó su compra como 1 pieza. Se puede corregir una vez.
        _legacy_lote = is_edit and not _tenia_unid and (to_float(_cant_prev, 1.0) > 1 or bool(_ped_unid))
        # Los campos se dibujan más abajo; aquí se lee lo que tienen escrito (Streamlit ya lo trae en session_state)
@@ -727,8 +728,10 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
                cantidad = 1                      # la pasaron de vendida a disponible: al menos 1
            else:
                disponibilidad = "v"              # pusieron 0 unidades: vendida
+       _quedan = 0                               # piezas que había antes del reabasto (para el costo promedio)
        if unid_agregar:                          # reabasto: se suman a lo que queda (si estaba vendida, quedaban 0)
-           cantidad = (cantidad if (is_edit and disponibilidad != "v") else 0) + unid_agregar
+           _quedan = cantidad if (is_edit and disponibilidad != "v") else 0
+           cantidad = _quedan + unid_agregar
            disponibilidad = "" if disponibilidad == "v" else disponibilidad
            c_cant.caption(f"Al guardar: **{cantidad}** (+{unid_agregar} compradas)")
 
@@ -895,7 +898,14 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
        c_fp = k2.selectbox(f"FORMA DE PAGO A COMPRA #{n}", pago_opts, index=_idx(pago_opts, d_c.get("fp")), key=f"{prefix}_fp_compra_{i_c}")
        c_qp = k3.selectbox(f"QUIÉN PAGÓ (COMPRA) #{n}", pago_quien_opts, index=_idx(pago_quien_opts, d_c.get("qp")), key=f"{prefix}_qp_compra_{i_c}")
        if i_c == 0:       # UNIDADES COMPRADAS (reabasto) junto al costo de la primera compra
-           k4, k5, k_u, k6 = st.columns([1, 1, 0.8, 1])
+           if is_edit:
+               k4, k5, k_u, k_l, k6 = st.columns([1, 1, 0.8, 0.9, 1])
+               k_l.text_input("COSTO POR PIEZA DEL REABASTO ($)", value="", placeholder="mismo", key=_k_lote,
+                              help="Lo que costó cada pieza de ESTE reabasto. Caudal descuenta unidades × este costo y "
+                                   "el costo por pieza de la ficha queda como el PROMEDIO de lo que hay en existencia. "
+                                   "Vacío = mismo costo que la Compra #1.")
+           else:
+               k4, k5, k_u, k6 = st.columns([1, 1, 0.8, 1])
            k_u.text_input("UNIDADES COMPRADAS", value="", placeholder="0", key=_k_agregar,
                           help="Las piezas que compraste ahora. Al guardar se suman a CANTIDAD, Caudal registra "
                                "unidades × costo por pieza y el campo queda vacío para el próximo reabasto.")
@@ -912,12 +922,22 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
                              help="Ficha anterior a «unidades compradas»: Caudal registró la compra como 1 pieza. "
                                   "Escribe cuántas piezas trajo esa compra (p. ej. 5) y Caudal registra la diferencia. "
                                   "No cambia la CANTIDAD.")
-           _costo_u = to_float(c_costo, 0.0)
+           _c_guardado = to_float(d_c.get("costo"), 0.0)
+           _c_base = to_float(c_costo, 0.0)
+           _costo_u = (to_float(st.session_state.get(_k_lote), 0.0) if is_edit else 0.0)
+           if not _costo_u and is_edit and unid_agregar and _c_guardado > 0 and abs(_c_base - _c_guardado) > 0.004:
+               _costo_u, _c_base = _c_base, _c_guardado     # cambiaron el costo #1 junto con el reabasto = precio del lote
+           _costo_u = _costo_u or _c_base
+           _prom_txt = ""
+           if unid_agregar and is_edit and abs(_costo_u - _c_base) > 0.004:
+               _prom = (_quedan * _c_base + unid_agregar * _costo_u) / (_quedan + unid_agregar)
+               _prom_txt = (f" Costo por pieza al guardar: **${_prom:,.2f}** (promedio de {_quedan} que quedan "
+                            f"+ {unid_agregar} nuevas).")
            if unid_agregar or unid_original or unidades_compradas > 1:
                st.caption(
                    (f"Reabasto: **+{unid_agregar}** piezas × ${_costo_u:,.2f} = **${unid_agregar * _costo_u:,.2f}** a Caudal. "
                     if unid_agregar else "")
-                   + f"Piezas compradas en total: {unidades_compradas}.")
+                   + f"Piezas compradas en total: {unidades_compradas}." + _prom_txt)
            if unid_agregar and d_c.get("pagado_monto") is not None:
                st.warning("Esta compra se pagó desde Pendientes por pagar: el reabasto NO se registra solo en Caudal. "
                           "Regístralo a mano en Caudal (Gasto) o agrégalo como otra compra.")
@@ -926,6 +946,29 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
        compras_capturadas.append({"prov": c_prov, "fp": c_fp, "qp": c_qp, "fadq": c_fadq, "costo": to_float(c_costo),
                                   "fpago": c_fpago, "notas": c_notas, "_txt": c_costo, **c_extra})
    _botones_bloques(num_comp_key, "compra")
+   # Reabasto a otro precio: Caudal descuenta cada lote con su costo (unidades × costo del lote) y la ficha queda con
+   # el costo PROMEDIO de lo que hay en existencia. «monto_caudal» (en la Compra #1) = lo que salió en total por todos
+   # los lotes; Caudal lo usa en vez de costo × unidades compradas.
+   _d0 = lista_compras[0] if lista_compras else {}
+   _monto_prev = None if _d0.get("monto_caudal") in (None, "") else to_float(_d0.get("monto_caudal"))
+   _costo_lote_reab = compras_capturadas[0]["costo"] if compras_capturadas else None
+   if is_edit and compras_capturadas and (unid_agregar or _monto_prev is not None):
+       _cc0 = compras_capturadas[0]
+       _costo_ant = to_float(_d0.get("costo"), 0.0)       # costo por pieza que estaba guardado
+       _costo_hoy = _cc0["costo"]                          # si lo corrigieron, la corrección vale para las piezas de antes
+       _costo_lote_campo = to_float(st.session_state.get(_k_lote), 0.0) if unid_agregar else 0.0
+       if unid_agregar and not _costo_lote_campo and _costo_ant > 0 and abs(_costo_hoy - _costo_ant) > 0.004:
+           # Reabasto sin «costo del reabasto» pero con el COSTO #1 cambiado: ese es el precio del lote nuevo,
+           # no una corrección de las piezas de antes
+           _costo_lote_campo, _costo_hoy = _costo_hoy, _costo_ant
+       _monto = ((_monto_prev if _monto_prev is not None else _costo_ant * _base_total)
+                 + (_costo_hoy - _costo_ant) * _base_total)
+       if unid_agregar:
+           _costo_lote_reab = _costo_lote_campo or _costo_hoy
+           _monto += unid_agregar * _costo_lote_reab
+           _cc0["costo"] = round((_quedan * _costo_hoy + unid_agregar * _costo_lote_reab) / (_quedan + unid_agregar), 2)
+           _cc0["_txt"] = _cc0["_txt"] or str(_cc0["costo"])
+       _cc0["monto_caudal"] = round(_monto, 2)
    requerimientos = st.text_input("REQUERIMIENTOS", value=str(datos_previos.get("REQUERIMIENTOS", "")), key=f"{prefix}_req")
    # Campos sueltos de siempre = la primera compra (los usan la búsqueda y las cargas de Excel)
    _c0 = compras_capturadas[0]
@@ -1060,8 +1103,13 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
                      "COSTO ADQUISICION + COSTO FINANCIERO + COSTO RESTAURO + COSTO FLETES + OTROS COSTOS"
                      + (" + COSTO BASE DE CONSIGNACIÓN" if es_consig else ""))
    if unidades_compradas > 1 and total_costo:
-       st.caption(f"Costo por pieza. Piezas compradas en total: {unidades_compradas} → en Caudal: "
-                  f"${total_costo * unidades_compradas:,.2f} (costo × {unidades_compradas}).")
+       _m0 = compras_capturadas[0].get("monto_caudal") if compras_capturadas else None
+       if _m0 is None:
+           st.caption(f"Costo por pieza. Piezas compradas en total: {unidades_compradas} → en Caudal: "
+                      f"${total_costo * unidades_compradas:,.2f} (costo × {unidades_compradas}).")
+       else:
+           st.caption(f"Costo por pieza (la compra es el promedio de lo que hay en existencia). Piezas compradas en "
+                      f"total: {unidades_compradas}. En Caudal la compra va por lotes: ${_m0:,.2f} en total.")
    st.divider()
    col_show, col_cp = st.columns(2)
    # ---------- SHOWROOM ----------
@@ -1261,7 +1309,8 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
                "UNIDADES_COMPRADAS": unidades_compradas,
                "REABASTOS": (list(datos_previos.get("REABASTOS") or [])
                              + ([{"unidades": unid_agregar, "fecha": time.strftime("%d/%m/%Y"),
-                                  "costo": num(total_costo)}] if unid_agregar else [])),
+                                  "costo": num(total_costo), "costo_lote": num(_costo_lote_reab)}]
+                                if unid_agregar else [])),
                **({"UNIDADES_PEDIDOS": _ped_unid} if _ped_unid else {})
            }
 

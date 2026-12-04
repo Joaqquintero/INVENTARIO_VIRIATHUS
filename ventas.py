@@ -602,6 +602,11 @@ def editar_items_pedido(sb, ped, filas, tomar_inventario=True, aceptar_vendidos=
                     raise ValueError(f"Renglón {n}: el modelo {modelo} ya figura como vendido. "
                                      "Marca «Aceptar modelos que ya figuran como vendidos» si es correcto.")
             if info is not None and tomar_inventario and cambio_modelo:
+                # La descripción también: si no la escribieron (o quedó la del renglón anterior), la del inventario
+                desc_txt = _nn(f.get("descripcion"))
+                desc_tocada = bool(desc_txt) if orig is None else desc_txt != _nn(orig.get("descripcion"))
+                if not desc_tocada and info.get("nombre"):
+                    f = {**f, "descripcion": info["nombre"]}
                 precio_tocado = precio > 0 if orig is None else round(precio, 2) != round(_num(orig.get("precio_unitario")), 2)
                 costo_tocado = costo > 0 if orig is None else round(costo, 2) != round(_num(orig.get("costo_unitario")), 2)
                 if not precio_tocado:
@@ -1155,6 +1160,43 @@ def _editar_pagos_ui(sb, ped, pagos, sel):
                 st.session_state["vp_avisos"] = [f"Ahora lo cobrado (${cobrado:,.2f}) es menor que el total, pero el status "
                                                  f"sigue en «{ped.get('status')}». Revísalo en «Cambiar status / observaciones»."]
             st.rerun()
+
+
+def _vista_previa_modelos(sb, editado, items, ve_costos, precio_libre):
+    """Debajo del editor de productos: lo que el inventario tiene de cada modelo nuevo o cambiado, para verlo antes de
+    guardar (el editor no se llena solo). Al guardar se toman de aquí la descripción, el precio y el costo que no se
+    hayan tocado (con la casilla «tomarlos del inventario»)."""
+    filas = []
+    for idx_f, fila in editado.iterrows():
+        modelo = _nn(fila.get("modelo"))
+        if not modelo or fila.get("quitar"):
+            continue
+        orig = items[idx_f] if isinstance(idx_f, int) and idx_f < len(items) else None
+        if orig is not None and str(orig.get("modelo") or "") == modelo:
+            continue                                   # mismo modelo que ya tenía: no cambia nada
+        try:
+            info = buscar_modelo(sb, modelo)
+        except Exception:
+            info = None
+        if info is None:
+            filas.append({"MODELO": modelo, "NOMBRE EN INVENTARIO": "❌ No existe en el inventario",
+                          "PRECIO INVENTARIO": None, **({"COSTO": None} if ve_costos else {}), "ESTADO": ""})
+            continue
+        estado = ("🔴 Vendido" if info["vendido"] else "🟡 Reservado" if info["reservado"]
+                  else f"🟢 Disponible ({int(info['stock'])})" if info["stock"] > 1 else "🟢 Disponible")
+        filas.append({"MODELO": modelo, "NOMBRE EN INVENTARIO": info["nombre"],
+                      "PRECIO INVENTARIO": info["precio"], **({"COSTO": info["costo"]} if ve_costos else {}),
+                      "ESTADO": estado})
+    if not filas:
+        return
+    st.markdown("**Lo que trae el inventario** (se aplica al tocar **Guardar productos**):")
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True,
+                 column_config={"PRECIO INVENTARIO": st.column_config.NumberColumn(format="$%.2f"),
+                                "COSTO": st.column_config.NumberColumn(format="$%.2f")})
+    st.caption("Al guardar: la descripción y el costo salen del inventario si no los cambiaste. "
+               + ("El precio también, salvo que escribas otro." if precio_libre else
+                  "El precio será el del inventario; si el acordado es otro, marca la casilla «Cambiar precio…» y "
+                  "escríbelo."))
 
 
 def _fecha_de(v):
@@ -2140,6 +2182,7 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                        if ve_costos else {}),
                     "quitar": st.column_config.CheckboxColumn("🗑 QUITAR", default=False,
                                                               help="Marca para quitar este renglón del pedido.")})
+            _vista_previa_modelos(sb, editado, items, ve_costos, ei_hab)
             envio_sn = [i for i in items if not i.get("modelo") and "envi" in
                         str(i.get("descripcion") or "").lower().replace("í", "i")]
             if envio_sn and not _num(ped.get("envio")):

@@ -259,6 +259,14 @@ def unidades_compradas(datos):
     return max(u, 1)
 
 
+def monto_bloque(b, costo, unidades=1):
+    """Lo que salió por un costo de la ficha: costo por pieza × unidades compradas. La Compra #1 con reabastos a otro
+    precio guarda «monto_caudal» (la suma de cada lote × su costo), porque su costo es el promedio de lo que queda."""
+    if b.get("monto_caudal") not in (None, ""):
+        return round(_num(b.get("monto_caudal")), 2)
+    return round(_num(costo) * unidades, 2)
+
+
 def _bloque(clave, tipo, b, costo, texto, unidades=1):
     """Un costo de la ficha para Caudal, o None si está «Pendiente por pagar» (se descuenta al pagarlo, desde
     Caudal → Pendientes). Si se pagó desde Pendientes cuentan el monto y la cuenta del pago, no lo que diga hoy la ficha.
@@ -271,7 +279,7 @@ def _bloque(clave, tipo, b, costo, texto, unidades=1):
         else:
             cm = cuenta_medio_de_ficha(b.get("qp"), b.get("fp"))
         return (clave, tipo, *cm, round(_num(b.get("pagado_monto")), 2), texto)
-    total = round(_num(costo) * unidades, 2)
+    total = monto_bloque(b, costo, unidades)
     if _num(b.get("ant")) > 0:
         # Con anticipo: aquí solo el anticipo (de quien pagó). El saldo vive en Pendientes con su propia referencia
         # («ficha:<modelo>:<tipo>:<n>:saldo») y entra a Caudal como otro movimiento cuando se paga.
@@ -279,7 +287,8 @@ def _bloque(clave, tipo, b, costo, texto, unidades=1):
         return (clave, tipo, *cuenta_medio_de_ficha(b.get("qp"), b.get("fp")), ant,
                 texto + f" · anticipo de {dinero(total)}")
     if unidades > 1:
-        texto += f" · {unidades} piezas × {dinero(_num(costo))}"
+        texto += (f" · {unidades} piezas por lotes" if b.get("monto_caudal") not in (None, "")
+                  else f" · {unidades} piezas × {dinero(_num(costo))}")
     return (clave, tipo, *cuenta_medio_de_ficha(b.get("qp"), b.get("fp")), total, texto)
 
 
@@ -373,13 +382,18 @@ def sincronizar_ficha(sb, modelo, previos, nuevos, usuario, completo=False):
         u_antes, u_ahora = unidades_compradas(previos), unidades_compradas(nuevos)
         # Reabasto: la ficha ya tenía UNIDADES COMPRADAS y se compraron más piezas al mismo costo por pieza.
         # (Si no lo tenía, es una ficha vieja a la que se le corrige la compra original: eso sí es corrección.)
+        # Compra #1 con un reabasto a otro precio: se anotó un lote nuevo en REABASTOS (con su costo por pieza)
+        lotes_n = (nuevos or {}).get("REABASTOS") or []
+        lote_nuevo = (clave == "compra:0" and len(lotes_n) > len((previos or {}).get("REABASTOS") or [])
+                      and _num(lotes_n[-1].get("costo_lote")) > 0)
         reabasto = (ya and not completo and nuevo_b and clave in antes and u_ahora > u_antes
                     and "UNIDADES_COMPRADAS" in (previos or {})
-                    and abs(costo_nuevo / u_ahora - antes[clave][4] / u_antes) < 0.01)
+                    and (lote_nuevo or abs(costo_nuevo / u_ahora - antes[clave][4] / u_antes) < 0.01))
         if reabasto:
             # Es una compra nueva, no una corrección: se ve como gasto normal
+            costo_pieza = _num(lotes_n[-1].get("costo_lote")) if lote_nuevo else costo_nuevo / u_ahora
             base["concepto"] = f"Reabasto · {base['concepto']}"
-            base["detalle"] = f"+{u_ahora - u_antes} piezas × {dinero(costo_nuevo / u_ahora)} · " + " · ".join(
+            base["detalle"] = f"+{u_ahora - u_antes} piezas × {dinero(costo_pieza)} · " + " · ".join(
                 x for x in (texto.split(" · ")[0], nombre) if x)
         elif ya and not completo:
             # Ya había algo cargado de este costo: lo que se registre ahora es una CORRECCIÓN (se ve en azul)

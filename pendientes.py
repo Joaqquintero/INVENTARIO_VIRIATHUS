@@ -237,7 +237,7 @@ def ref_ficha(modelo, tipo, n):
 def sincronizar_costos_ficha(sb, modelo, datos, usuario):
     """Después de guardar la ficha: los costos marcados «Pendiente por pagar» quedan en la lista (o se actualizan);
     los que se desmarcaron o se quitaron salen de la lista. Devuelve una lista de avisos."""
-    from caudal import unidades_compradas
+    from caudal import unidades_compradas, monto_bloque
     modelo = str(modelo).strip()
     nombre = " ".join(str(datos.get("NOMBRE") or "").split())
     u = unidades_compradas(datos)              # el costo de la ficha es por pieza: se debe costo × unidades del lote
@@ -247,7 +247,7 @@ def sincronizar_costos_ficha(sb, modelo, datos, usuario):
     for tipo, (lista_k, _) in LISTA_DE_TIPO.items():
         for n, b in enumerate(datos.get(lista_k) or []):
             ref = ref_ficha(modelo, tipo, n)
-            costo = round(_num(b.get("costo")) * u, 2)
+            costo = monto_bloque(b, b.get("costo"), u)   # compra con reabastos a otro precio: la suma de los lotes
             ant = round(_num(b.get("ant")), 2)
             if ant > 0:
                 # Con anticipo: el anticipo ya fue a Caudal; aquí queda el SALDO, con su propia referencia
