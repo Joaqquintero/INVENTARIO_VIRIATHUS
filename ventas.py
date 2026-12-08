@@ -6,6 +6,7 @@ Se usa desde app.py con:   render_ventas(supabase, user)
 Requiere las tablas creadas con ventas_schema.sql
 (catalogos, pedidos, pedido_items, pedido_vendedores, pedido_pagos y las vistas v_comisiones*).
 """
+from contextlib import contextmanager
 import json
 import math
 import re
@@ -1000,6 +1001,27 @@ def _reset_formulario():
 # ----------------------------------------------------------------------
 # PESTAÑA: NUEVO PEDIDO
 # ----------------------------------------------------------------------
+def _subir_a_mensaje(texto):
+    """Lleva la pantalla (con desplazamiento suave) hasta el aviso verde que dice `texto`. Streamlit no tiene una
+    forma propia de hacerlo: un mini script busca ese aviso en la página y lo pone arriba. Si no lo encuentra en
+    2 segundos, no hace nada."""
+    import json as _json
+    import streamlit.components.v1 as components
+    components.html(f"""<script>
+const buscado = {_json.dumps(texto)};
+let intentos = 0;
+const t = setInterval(() => {{
+  intentos++;
+  try {{
+    const d = window.parent.document;
+    const aviso = [...d.querySelectorAll('[data-testid="stAlert"]')].find(a => a.innerText.includes(buscado));
+    if (aviso) {{ aviso.scrollIntoView({{behavior: "smooth", block: "start"}}); clearInterval(t); }}
+  }} catch (e) {{ clearInterval(t); }}
+  if (intentos > 20) clearInterval(t);
+}}, 100);
+</script>""", height=0)
+
+
 def _mostrar_ultimo(prefijo):
     """Mensaje de «pedido guardado» + descarga del PDF. `prefijo` evita llaves repetidas si se muestra en dos pestañas."""
     ss = st.session_state
@@ -1007,6 +1029,8 @@ def _mostrar_ultimo(prefijo):
     if not ult:
         return
     st.success(ult["msg"])
+    if ult.pop("subir", False):        # recién guardado: llevar la pantalla hasta este mensaje y sus botones
+        _subir_a_mensaje(ult["msg"])
     for aviso in ult["avisos"]:
         st.warning(aviso)
     b1, b2 = st.columns([3, 1])
@@ -1057,6 +1081,26 @@ CAMPOS_FACTURA = ("requiere_facturacion", "uso_cfdi", "concepto", "telefono_fact
                   "notas_facturacion")
 
 
+@contextmanager
+def _exp_pedido(sel, nombre, etiqueta, expanded=False):
+    """Recuadro desplegable del detalle de un pedido que SIGUE ABIERTO después de guardar algo en él (antes se
+    cerraba con cada guardado y había que volver a abrirlo). Muestra ahí mismo el mensaje de «guardado»."""
+    ss = st.session_state
+    abierto = ss.get(f"vp_exp_{sel}") == nombre
+    with st.expander(etiqueta, expanded=expanded or abierto) as e:
+        if abierto and ss.get(f"vp_exp_msg_{sel}"):
+            st.success("✅ " + ss.pop(f"vp_exp_msg_{sel}"))
+        yield e
+
+
+def _quedar_abierto(sel, nombre):
+    """Al guardar dentro de un recuadro: que vuelva a aparecer abierto, con el mensaje adentro."""
+    ss = st.session_state
+    ss[f"vp_exp_{sel}"] = nombre
+    if ss.get("vp_msg"):
+        ss[f"vp_exp_msg_{sel}"] = ss["vp_msg"]
+
+
 def _editar_entrega_facturacion(sb, ped, sel):
     """Expander del detalle: agregar, quitar o corregir los datos de entrega y de facturación de un pedido guardado."""
     def v(c):
@@ -1069,7 +1113,7 @@ def _editar_entrega_facturacion(sb, ped, sel):
             return None
 
     k = lambda n: f"vp_ef_{n}_{sel}"
-    with st.expander("Datos de entrega y facturación"):
+    with _exp_pedido(sel, "entrega", "Datos de entrega y facturación"):
         st.caption("Agrega, corrige o quita los datos de entrega y de facturación. Al marcar facturación, el pedido "
                    "aparece en «Por facturar».")
         req_ent = st.checkbox("Este pedido lleva DATOS DE ENTREGA", value=bool(ped.get("requiere_entrega")),
@@ -1142,12 +1186,13 @@ def _editar_entrega_facturacion(sb, ped, sel):
                 resumen.append("cambió " + ", ".join(otros))
             codigos.registrar(sb, quien, "Editó entrega/facturación", "pedido", sel, "; ".join(resumen))
             st.session_state["vp_msg"] = f"Pedido {sel}: datos de entrega y facturación guardados."
+            _quedar_abierto(sel, "entrega")
             st.rerun()
 
 
 def _editar_pagos_ui(sb, ped, pagos, sel):
     """Expander del detalle: corregir cómo y dónde se pagó (forma de pago, banco / caja, monto y fecha)."""
-    with st.expander("Pagos: cómo y dónde se pagó"):
+    with _exp_pedido(sel, "pagos", "Pagos: cómo y dónde se pagó"):
         st.caption("Corrige la forma de pago, el banco / caja, el monto o la fecha de los cobros ya registrados. "
                    "Lo cobrado y el saldo se recalculan solos. Para un cobro nuevo usa «Registrar el cobro del saldo» "
                    "en «Cambiar status / observaciones».")
@@ -1183,6 +1228,7 @@ def _editar_pagos_ui(sb, ped, pagos, sel):
                 return
             codigos.registrar(sb, quien, "Corrigió pagos", "pedido", sel, detalle)
             st.session_state["vp_msg"] = f"Pedido {sel}: pagos corregidos."
+            _quedar_abierto(sel, "pagos")
             cobrado = round(sum(_num(r.get("monto")) for r in filas), 2)
             if ped.get("status") in SALDO_CERO and cobrado < round(_num(ped.get("total")), 2) - 0.01:
                 st.session_state["vp_avisos"] = [f"Ahora lo cobrado (${cobrado:,.2f}) es menor que el total, pero el status "
@@ -1728,7 +1774,7 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
                 avisos.append(f"El pedido se guardó, pero no se pudo generar el PDF ({ex}). "
                               "Puedes descargarlo después desde la pestaña Pedidos.")
             ss["vt_ultimo"] = {"numero": numero, "pdf": pdf, "pdf2": pdf2, "cliente": cliente.strip(), "telefono": telefono, "avisos": avisos,
-                               "msg": f"Pedido N° {numero} guardado correctamente."}
+                               "msg": f"Pedido N° {numero} guardado correctamente.", "subir": True}
             if dc:
                 ss.pop("vt_desde_cot", None)
             _reset_formulario()
@@ -1854,27 +1900,87 @@ def excel_pedidos_mes(sb, anio, mes):
         ws.auto_filter.ref = ws.dimensions
 
     n = lambda k: (lambda f: _num(f.get(k)))
+
+    # Cobros por pedido: cuánto entró por cada forma de pago y a dónde fue (banco / caja)
+    def _txt(v, vacio):
+        return str(v or "").strip() or vacio
+    por_forma, por_destino, formas, destinos = {}, {}, {}, {}
+    for pg in pags:
+        num, monto = pg["numero_pedido"], _num(pg.get("monto"))
+        forma = _txt(pg.get("forma_pago"), "Sin forma de pago").capitalize()
+        destino = _txt(pg.get("banco_caja"), "Sin banco / caja").upper()
+        formas[forma] = formas.get(forma, 0) + 1
+        destinos[destino] = destinos.get(destino, 0) + 1
+        f_ped = por_forma.setdefault(num, {})
+        f_ped[forma] = round(f_ped.get(forma, 0) + monto, 2)
+        d_ped = por_destino.setdefault(num, {})
+        clave = f"{forma} → {destino}"
+        d_ped[clave] = round(d_ped.get(clave, 0) + monto, 2)
+    formas = sorted(formas, key=lambda x: (-formas[x], x))              # las más usadas primero
+    col_formas = [(f.upper(), (lambda fo: lambda p: por_forma.get(p["numero_pedido"], {}).get(fo, 0))(f))
+                  for f in formas]
+    a_donde = ("¿A DÓNDE FUE? (FORMA → BANCO / CAJA)",
+               lambda p: " · ".join(f"{k} ${v:,.2f}" for k, v in por_destino.get(p["numero_pedido"], {}).items()))
+
     hoja(wb.active, "Pedidos", [
         ("N° PEDIDO", "numero_pedido"), ("FECHA", "fecha"), ("CLIENTE", "cliente"),
         ("VENDEDOR(ES)", lambda f: ", ".join(vends.get(f["numero_pedido"], []))),
         ("CATEGORÍA", "categoria_venta"), ("OBSERVACIONES", "estado_pedido"), ("STATUS", "status"),
         ("SUBTOTAL", n("subtotal")), ("IVA", n("iva")), ("ENVÍO", n("envio")), ("TOTAL", n("total")),
-        ("COBRADO", n("anticipo")), ("SALDO", n("saldo")), ("COSTO", n("costo_total")),
+        ("COBRADO", n("anticipo")), ("SALDO", n("saldo"))] + col_formas + [a_donde,
+        ("COSTO", n("costo_total")),
         ("UTILIDAD", lambda f: round(_num(f.get("total")) - _num(f.get("costo_total")), 2)),
-        ("EFECTIVO", n("efectivo")), ("FACTURADO CON IVA", n("facturado_con_iva")),
+        ("EFECTIVO (FACTURACIÓN)", n("efectivo")), ("FACTURADO CON IVA", n("facturado_con_iva")),
         ("FACTURADO SIN IVA", n("facturado_sin_iva")), ("N° FACTURA", "no_factura"),
         ("REQUIERE FACTURA", lambda f: "Sí" if f.get("requiere_facturacion") else "No"),
         ("NOTAS", "observaciones")], peds,
-        dinero=("SUBTOTAL", "IVA", "ENVÍO", "TOTAL", "COBRADO", "SALDO", "COSTO", "UTILIDAD", "EFECTIVO",
-                "FACTURADO CON IVA", "FACTURADO SIN IVA"))
+        dinero=("SUBTOTAL", "IVA", "ENVÍO", "TOTAL", "COBRADO", "SALDO", "COSTO", "UTILIDAD",
+                "EFECTIVO (FACTURACIÓN)", "FACTURADO CON IVA", "FACTURADO SIN IVA") + tuple(c for c, _ in col_formas))
+    wb.active.column_dimensions[get_column_letter(14 + len(col_formas))].width = 60     # «¿A dónde fue?»
     hoja(wb.create_sheet(), "Productos", [
         ("N° PEDIDO", "numero_pedido"), ("MODELO", lambda f: "S/N" if f.get("es_sn") else f.get("modelo")),
         ("DESCRIPCIÓN", "descripcion"), ("CANTIDAD", "cantidad"), ("PRECIO UNITARIO", n("precio_unitario")),
         ("DESCUENTO %", n("descuento_pct")), ("TOTAL", n("total_linea")), ("COSTO UNITARIO", n("costo_unitario"))],
         its, dinero=("PRECIO UNITARIO", "TOTAL", "COSTO UNITARIO"))
+    clientes = {p["numero_pedido"]: p.get("cliente") for p in peds}
     hoja(wb.create_sheet(), "Cobros", [
-        ("N° PEDIDO", "numero_pedido"), ("FECHA", "fecha_pago"), ("FORMA DE PAGO", "forma_pago"),
+        ("N° PEDIDO", "numero_pedido"), ("CLIENTE", lambda f: clientes.get(f["numero_pedido"])),
+        ("FECHA", "fecha_pago"), ("FORMA DE PAGO", "forma_pago"),
         ("BANCO / CAJA", "banco_caja"), ("MONTO", n("monto"))], pags, dinero=("MONTO",))
+
+    # Resumen: cuánto entró por forma de pago y a dónde fue (sin los pedidos cancelados)
+    cancelados = {p["numero_pedido"] for p in peds
+                  if "cancelado" in (str(p.get("status") or "").lower(), str(p.get("estado_pedido") or "").lower())}
+    tabla = {}
+    for pg in pags:
+        if pg["numero_pedido"] in cancelados:
+            continue
+        forma = _txt(pg.get("forma_pago"), "Sin forma de pago").capitalize()
+        destino = _txt(pg.get("banco_caja"), "Sin banco / caja").upper()
+        tabla.setdefault(destino, {})
+        tabla[destino][forma] = round(tabla[destino].get(forma, 0) + _num(pg.get("monto")), 2)
+    ws = wb.create_sheet("Resumen", 0)          # primera hoja
+    ws.append([f"Cobros de los pedidos de {MESES_ES[mes - 1]} {anio} (sin cancelados)"])
+    ws["A1"].font = Font(bold=True, size=13)
+    ws.append(["Por banco / caja (renglones) y forma de pago (columnas). Incluye cobros de esos pedidos "
+               "aunque se hayan cobrado otro mes."])
+    ws.append([])
+    ws.append(["BANCO / CAJA"] + [f.upper() for f in formas] + ["TOTAL"])
+    for c in ws[4]:
+        c.font, c.fill = negrita, fondo
+    for destino in sorted(tabla, key=lambda d: -sum(tabla[d].values())):
+        fila = [tabla[destino].get(f, 0) for f in formas]
+        ws.append([destino] + fila + [round(sum(fila), 2)])
+    tot = [round(sum(tabla[d].get(f, 0) for d in tabla), 2) for f in formas]
+    ws.append(["TOTAL"] + tot + [round(sum(tot), 2)])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for fila in ws.iter_rows(min_row=5, min_col=2):
+        for c in fila:
+            c.number_format = '"$"#,##0.00'
+    ws.column_dimensions["A"].width = 34
+    for j in range(2, len(formas) + 3):
+        ws.column_dimensions[get_column_letter(j)].width = 18
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue(), len(peds)
@@ -1892,7 +1998,8 @@ def _descarga_mes(sb, user):
             a, m = (a - 1, 12) if m == 1 else (a, m - 1)
         elegido = st.selectbox("Mes", meses, key="vp_xls_mes",
                                format_func=lambda am: f"{MESES_ES[am[1] - 1].capitalize()} {am[0]}")
-        st.caption("Tres hojas: Pedidos (un renglón por pedido, con totales, cobrado, saldo y facturación), "
+        st.caption("Cuatro hojas: Resumen (cuánto entró por forma de pago y a qué banco / caja), Pedidos (un "
+                   "renglón por pedido, con lo cobrado en efectivo, tarjeta, transferencia… y a dónde fue), "
                    "Productos y Cobros.")
         listo = ss.get("vp_xls")
         if listo and listo[0] != elegido:                 # cambió el mes: se descarta el anterior
@@ -2131,7 +2238,7 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
 
     if user["role"] in ROLES_EDITAR:
         ya_cancelado = ped.get("estado_pedido") == "Cancelado" or ped.get("status") == "Cancelado"
-        with st.expander("Cambiar status / observaciones"):
+        with _exp_pedido(sel, "estado", "Cambiar status / observaciones"):
             if ya_cancelado and not puede_cancelar:
                 st.caption("Tu rol no puede modificar un pedido cancelado.")
             else:
@@ -2188,6 +2295,7 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                                           + (f"; cobro ${pago['monto']:,.2f}" if pago else ""))
                         st.session_state["vp_msg"] = mensaje
                         st.session_state["vp_avisos"] = avisos
+                        _quedar_abierto(sel, "estado")
                         st.rerun()
 
     if user["role"] in ROLES_EDITAR and ped.get("estado_pedido") != "Cancelado" and ped.get("status") != "Cancelado":
@@ -2196,7 +2304,8 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
             _editar_pagos_ui(sb, ped, pagos, sel)
 
     if puede_cancelar and items and ped.get("estado_pedido") != "Cancelado" and ped.get("status") != "Cancelado":
-        with st.expander("Editar productos del pedido" + (" (modelo, precio, costo)" if ve_costos else " (modelo, precio, descuento)")):
+        with _exp_pedido(sel, "productos", "Editar productos del pedido"
+                         + (" (modelo, precio, costo)" if ve_costos else " (modelo, precio, descuento)")):
             st.markdown("- **Quitar un producto:** marca su casilla **QUITAR** (última columna).\n"
                         "- **Agregar uno:** escríbelo en un renglón vacío de abajo (modelo vacío = S/N).\n"
                         "- **Envío:** ponlo en el campo **ENVÍO**, no como producto S/N.\n"
@@ -2272,10 +2381,11 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                     st.session_state[f"vp_ei_v_{sel}"] = vers + 1      # el editor vuelve a leer el pedido guardado
                     st.session_state["vp_msg"] = mensaje
                     st.session_state["vp_avisos"] = avisos
+                    _quedar_abierto(sel, "productos")
                     st.rerun()
 
     if user["role"] in ROLES_EDITAR:
-        with st.expander("Facturación y efectivo"):
+        with _exp_pedido(sel, "facturacion", "Facturación y efectivo"):
             en_efectivo = round(sum(_num(pg.get("monto")) for pg in pagos
                                     if str(pg.get("forma_pago") or "").strip().lower() == "efectivo"), 2)
             st.caption(f"Pagos registrados en efectivo: ${en_efectivo:,.2f}  |  "
@@ -2308,13 +2418,15 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                     codigos.registrar(sb, quien3, "Editó facturación/efectivo", "pedido", sel,
                                       f"efectivo {v_efec} · con IVA {v_con} · factura {v_fact}")
                     st.session_state["vp_msg"] = mensaje
+                    _quedar_abierto(sel, "facturacion")
                     st.rerun()
 
     nombres_v = [v["vendedor"] for v in vends]
     direccion = con_direccion(nombres_v)
     if len(vends) > 1 and (user["role"] in ROLES_REPARTO if direccion else user["role"] in ROLES_EDITAR):
         falta = direccion and any(v.get("porcentaje") is None for v in vends)
-        with st.expander("⚠️ Falta el reparto de la comisión" if falta else "Reparto de la comisión entre vendedores",
+        with _exp_pedido(sel, "reparto",
+                         "⚠️ Falta el reparto de la comisión" if falta else "Reparto de la comisión entre vendedores",
                          expanded=falta):
             nuevos_pct = reparto_comision(nombres_v, f"vp_pct_{sel}",
                                           {v["vendedor"]: v.get("porcentaje") for v in vends})
@@ -2335,6 +2447,7 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                         codigos.registrar(sb, quien5, "Cambió reparto de comisión", "pedido", sel, detalle)
                         pendientes_reparto.clear()
                         st.session_state["vp_msg"] = f"Reparto de la comisión del pedido {sel}: {detalle}."
+                        _quedar_abierto(sel, "reparto")
                         st.rerun()
 
     if puede_cancelar and ped.get("estado_pedido") != "Cancelado" and ped.get("status") != "Cancelado":

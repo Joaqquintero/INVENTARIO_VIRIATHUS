@@ -51,6 +51,29 @@ div[class*="__accpdf"] button:hover { background: #b0433f !important; }
 div[class*="__accver"] button { background: #3d9cc0 !important; }
 div[class*="__accver"] button:hover { background: #2f86a8 !important; }
 div[class*="__accbajar"] button { background: #4f9d5b !important; }
+/* Etiqueta de cada dato: solo se ve en el celular (en la compu ya está el encabezado de la tabla) */
+.lbl { display: none; }
+/* ---- Celular: cada renglón se vuelve una tarjeta ----
+   Sin encabezado; arriba los botones; abajo los datos en dos columnas, cada uno con su etiqueta y sin cortar
+   el texto con «…». */
+@media (max-width: 640px) {
+  div[class*="st-key-cabeza_"] { display: none !important; }
+  div[class*="st-key-fila_"] { padding: 12px 12px 10px; border-top: 1px solid rgba(196,189,151,.30); }
+  div[class*="st-key-fila_"] [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; row-gap: 10px !important;
+    column-gap: 14px !important; align-items: flex-start !important; }
+  div[class*="st-key-fila_"] [data-testid="stColumn"] { flex: 1 1 calc(50% - 14px) !important;
+    min-width: calc(50% - 14px) !important; max-width: calc(50% - 7px) !important; width: auto !important; }
+  /* botones y casilla: solo su ancho, juntos en la primera línea */
+  div[class*="st-key-fila_"] [data-testid="stColumn"]:has(div[class*="__acc"]),
+  div[class*="st-key-fila_"] [data-testid="stColumn"]:has(input[type="checkbox"]) {
+    flex: 0 0 auto !important; min-width: 0 !important; max-width: none !important; }
+  div[class*="st-key-fila_"] [data-testid="stColumn"]:has(div[class*="__acc"]) + [data-testid="stColumn"]:not(:has(div[class*="__acc"])) {
+    flex: 1 1 0 !important; min-width: 0 !important; max-width: none !important; }
+  div[class*="__acc"] button { height: 36px; width: 42px; }
+  div[class*="st-key-fila_"] p { white-space: normal; overflow: visible; font-size: .95rem; }
+  .lbl { display: block; font-size: .68rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+    color: #C4BD97; margin-bottom: 1px; }
+}
 </style>"""
 
 
@@ -177,10 +200,12 @@ def lista(filas, columnas, clave, armar_pdf=None, al_ver=None, ayuda_pdf="Descar
                 if al_ver is not None:
                     _boton(cols[j], f"{k}__accver", "", ICONO_VER, ayuda_ver, on_click=al_ver, args=(fila,))
                     j += 1
-                for col, (_, _, valor) in zip(cols[j:], columnas):
+                for col, (nombre_col, _, valor) in zip(cols[j:], columnas):
                     texto = str(valor(fila) or "—")
                     titulo = html.escape(texto.replace("**", ""), quote=True)
-                    col.markdown(f'<span title="{titulo}">{_seguro(html.escape(texto, quote=False))}</span>',
+                    etiqueta = _seguro(html.escape(str(nombre_col), quote=False))   # se ve solo en el celular
+                    col.markdown(f'<span class="lbl">{etiqueta}</span>'
+                                 f'<span title="{titulo}">{_seguro(html.escape(texto, quote=False))}</span>',
                                  unsafe_allow_html=True)
 
 
