@@ -132,21 +132,21 @@ def _fmt_unitario(x):
 # ----------------------------------------------------------------------
 _CSS = """
 <style>
- body{margin:0;font-family:"Source Sans Pro",-apple-system,Segoe UI,Roboto,sans-serif;color:#31333F;background:transparent}
+ /* Colores del tema Viriathus oscuro (.streamlit/config.toml): texto claro sobre el fondo carbón de la app */
+ body{margin:0;font-family:"Source Sans Pro",-apple-system,Segoe UI,Roboto,sans-serif;color:#F2EFE6;background:transparent}
  table{border-collapse:collapse;width:100%;font-size:14px}
- th{text-align:left;font-weight:600;font-size:12px;color:#6b6d76;padding:6px 8px;border-bottom:1px solid #ddd;white-space:nowrap}
- td{padding:6px 8px;border-bottom:1px solid #eee;vertical-align:top}
+ th{text-align:left;font-weight:600;font-size:12px;color:#C4BD97;padding:6px 8px;border-bottom:1px solid #4a4744;white-space:nowrap}
+ td{padding:6px 8px;border-bottom:1px solid #3a3836;vertical-align:top}
  td.c{cursor:pointer;border-radius:4px}
- td.c:hover{background:#eef3ff}
- td.ok{background:#d9f5df !important}
+ td.c:hover{background:#3a3836}
+ td.ok{background:#1f4d2b !important}
  td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
- tr.tot td{font-weight:600;border-top:2px solid #ccc}
- .bar{display:flex;gap:8px;align-items:center;margin:0 0 8px 0;font-size:13px;color:#6b6d76}
- button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer}
- button:hover{background:#f3f3f3}
- .av{color:#a35a00;font-size:12px}
- @media (prefers-color-scheme: dark){body{color:#fafafa}th{color:#aaa;border-color:#444}td{border-color:#333}
-   td.c:hover{background:#26324d}td.ok{background:#1f4d2b !important}button{background:#262730;color:#fafafa;border-color:#555}}
+ tr.tot td{font-weight:600;color:#C4BD97;border-top:2px solid #C4BD97}
+ .bar{display:flex;gap:8px;align-items:center;margin:0 0 8px 0;font-size:13px;color:#b9b4a8}
+ button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid #C4BD97;border-radius:6px;background:#1E1D1C;
+   color:#F2EFE6;cursor:pointer}
+ button:hover{background:#3a3836}
+ .av{color:#f0b35a;font-size:12px}
 </style>
 """
 
