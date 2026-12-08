@@ -104,10 +104,12 @@ def _norm(texto):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _clientes_registrados(_sb):
-    """Clientes distintos de la tabla pedidos: {nombre normalizado: {nombre, pedidos, ultima}}."""
+    """Clientes distintos de la tabla pedidos: {nombre normalizado: {nombre, pedidos, ultima, telefono, email,
+    celular}}. Teléfono, e-mail y celular: los del pedido más reciente que los tenga."""
     clientes, desde = {}, 0
     while True:
-        filas = (_sb.table("pedidos").select("cliente,fecha").gte("numero_pedido", pedido_desde())
+        filas = (_sb.table("pedidos").select("cliente,fecha,telefono,email,celular")
+                 .gte("numero_pedido", pedido_desde())
                  .order("fecha", desc=True).range(desde, desde + 999).execute().data)
         for r in filas:
             nombre = (r.get("cliente") or "").strip()
@@ -115,8 +117,12 @@ def _clientes_registrados(_sb):
             if not nn or nn in CLIENTES_IGNORADOS:
                 continue
             # Las filas vienen de la más reciente a la más antigua: la primera fija nombre y última compra
-            g = clientes.setdefault(nn, {"nombre": nombre, "pedidos": 0, "ultima": r.get("fecha")})
+            g = clientes.setdefault(nn, {"nombre": nombre, "pedidos": 0, "ultima": r.get("fecha"),
+                                         "telefono": "", "email": "", "celular": ""})
             g["pedidos"] += 1
+            for campo in ("telefono", "email", "celular"):
+                if not g[campo] and str(r.get(campo) or "").strip():
+                    g[campo] = str(r.get(campo)).strip()
         if len(filas) < 1000:
             break
         desde += 1000
@@ -134,8 +140,30 @@ def sugerir_clientes(sb, texto, max_res=6):
     return hallados[:max_res]
 
 
-def _usar_cliente(key, nombre):
-    st.session_state[key] = nombre
+def _usar_cliente(key, nombre, contacto=None, marca=None):
+    """Pone el nombre del cliente registrado y, si se pasa `contacto` = {clave del campo: valor}, llena teléfono,
+    e-mail y celular con los de su último pedido. Solo pisa un campo vacío o uno que se había cargado solo antes
+    (al cambiar de cliente); lo que escribió el vendedor se respeta. `marca` guarda lo que se cargó."""
+    ss = st.session_state
+    if key:                       # None: el nombre ya está bien (y su campo ya se dibujó: no se puede tocar)
+        ss[key] = nombre
+    if not contacto:
+        return
+    antes = (ss.get(marca) or {}) if marca else {}
+    for k_campo, valor in contacto.items():
+        actual = str(ss.get(k_campo) or "").strip()
+        if valor and (not actual or actual == antes.get(k_campo)):
+            ss[k_campo] = valor
+        elif not valor and actual and actual == antes.get(k_campo):
+            ss[k_campo] = ""      # era del cliente anterior y este no lo tiene
+    if marca:
+        ss[marca] = {kc: str(ss.get(kc) or "").strip() for kc, v in contacto.items() if v}
+
+
+def _contacto_de(cliente_reg, k):
+    """{clave del campo del formulario: dato registrado} para teléfono, e-mail y celular."""
+    return {k("tel"): cliente_reg.get("telefono") or "", k("email"): cliente_reg.get("email") or "",
+            k("cel"): cliente_reg.get("celular") or ""}
 
 
 # ----------------------------------------------------------------------
@@ -1256,12 +1284,30 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
                     f"última compra {exacto['ultima']}.")
             if exacto["nombre"] != cliente.strip():
                 st.button(f"Usar el nombre tal como está registrado: {exacto['nombre']}",
-                          key=k("sug_exacto"), on_click=_usar_cliente, args=(k("cliente"), exacto["nombre"]))
+                          key=k("sug_exacto"), on_click=_usar_cliente,
+                          args=(k("cliente"), exacto["nombre"], _contacto_de(exacto, k), k("contacto_vals")))
+            # Nombre escrito igual al registrado: se cargan sus datos de contacto una vez (en los campos vacíos;
+            # los campos todavía no se dibujaron en esta vuelta, así que se pueden llenar aquí)
+            marca = k("contacto_de")
+            if ss.get(marca) != _norm(exacto["nombre"]):
+                ss[marca] = _norm(exacto["nombre"])
+                datos = _contacto_de(exacto, k)
+                _usar_cliente(None, None, datos, k("contacto_vals"))
+                cargados = [et for (kc, v), et in zip(datos.items(), ("teléfono", "e-mail", "celular"))
+                            if v and str(ss.get(kc) or "").strip() == v]
+                ss[k("contacto_msg")] = ("Teléfono/e-mail de su último pedido: se cargaron "
+                                         + ", ".join(cargados) + ". Revísalos." if cargados else "")
+            if ss.get(k("contacto_msg")):
+                st.caption("📇 " + ss[k("contacto_msg")])
         else:
-            st.caption("¿Es alguno de estos clientes ya registrados? Tócalo para usar el mismo nombre:")
+            ss.pop(k("contacto_de"), None)
+            ss.pop(k("contacto_msg"), None)
+            st.caption("¿Es alguno de estos clientes ya registrados? Tócalo para usar el mismo nombre "
+                       "y cargar su teléfono y e-mail:")
             for i, s in enumerate(sugeridos):
                 st.button(f"{s['nombre']}  ·  {s['pedidos']} pedido(s)  ·  última: {s['ultima']}",
-                          key=k(f"sug_{i}"), on_click=_usar_cliente, args=(k("cliente"), s["nombre"]))
+                          key=k(f"sug_{i}"), on_click=_usar_cliente,
+                          args=(k("cliente"), s["nombre"], _contacto_de(s, k), k("contacto_vals")))
 
     k1, k2, k3 = st.columns(3)
     telefono = k1.text_input("TELÉFONO", key=k("tel"))
