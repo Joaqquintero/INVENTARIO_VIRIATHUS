@@ -1899,7 +1899,10 @@ def excel_pedidos_mes(sb, anio, mes):
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
 
-    n = lambda k: (lambda f: _num(f.get(k)))
+    # Pedidos cancelados: siguen apareciendo (con su status) pero todos sus montos van en 0, para que no sumen
+    cancelados = {p["numero_pedido"] for p in peds
+                  if "cancelado" in (str(p.get("status") or "").lower(), str(p.get("estado_pedido") or "").lower())}
+    n = lambda k: (lambda f: 0.0 if f.get("numero_pedido") in cancelados else _num(f.get(k)))
 
     # Cobros por pedido: cuánto entró por cada forma de pago y a dónde fue (banco / caja)
     def _txt(v, vacio):
@@ -1907,6 +1910,8 @@ def excel_pedidos_mes(sb, anio, mes):
     por_forma, por_destino, formas, destinos = {}, {}, {}, {}
     for pg in pags:
         num, monto = pg["numero_pedido"], _num(pg.get("monto"))
+        if num in cancelados:
+            continue
         forma = _txt(pg.get("forma_pago"), "Sin forma de pago").capitalize()
         destino = _txt(pg.get("banco_caja"), "Sin banco / caja").upper()
         formas[forma] = formas.get(forma, 0) + 1
@@ -1920,7 +1925,7 @@ def excel_pedidos_mes(sb, anio, mes):
     col_formas = [(f.upper(), (lambda fo: lambda p: por_forma.get(p["numero_pedido"], {}).get(fo, 0))(f))
                   for f in formas]
     a_donde = ("¿A DÓNDE FUE? (FORMA → BANCO / CAJA)",
-               lambda p: " · ".join(f"{k} ${v:,.2f}" for k, v in por_destino.get(p["numero_pedido"], {}).items()))
+               lambda p: "CANCELADO" if p["numero_pedido"] in cancelados else " · ".join(f"{k} ${v:,.2f}" for k, v in por_destino.get(p["numero_pedido"], {}).items()))
 
     hoja(wb.active, "Pedidos", [
         ("N° PEDIDO", "numero_pedido"), ("FECHA", "fecha"), ("CLIENTE", "cliente"),
@@ -1929,7 +1934,8 @@ def excel_pedidos_mes(sb, anio, mes):
         ("SUBTOTAL", n("subtotal")), ("IVA", n("iva")), ("ENVÍO", n("envio")), ("TOTAL", n("total")),
         ("COBRADO", n("anticipo")), ("SALDO", n("saldo"))] + col_formas + [a_donde,
         ("COSTO", n("costo_total")),
-        ("UTILIDAD", lambda f: round(_num(f.get("total")) - _num(f.get("costo_total")), 2)),
+        ("UTILIDAD", lambda f: 0.0 if f["numero_pedido"] in cancelados
+                     else round(_num(f.get("total")) - _num(f.get("costo_total")), 2)),
         ("EFECTIVO (FACTURACIÓN)", n("efectivo")), ("FACTURADO CON IVA", n("facturado_con_iva")),
         ("FACTURADO SIN IVA", n("facturado_sin_iva")), ("N° FACTURA", "no_factura"),
         ("REQUIERE FACTURA", lambda f: "Sí" if f.get("requiere_facturacion") else "No"),
@@ -1940,17 +1946,18 @@ def excel_pedidos_mes(sb, anio, mes):
     hoja(wb.create_sheet(), "Productos", [
         ("N° PEDIDO", "numero_pedido"), ("MODELO", lambda f: "S/N" if f.get("es_sn") else f.get("modelo")),
         ("DESCRIPCIÓN", "descripcion"), ("CANTIDAD", "cantidad"), ("PRECIO UNITARIO", n("precio_unitario")),
-        ("DESCUENTO %", n("descuento_pct")), ("TOTAL", n("total_linea")), ("COSTO UNITARIO", n("costo_unitario"))],
+        ("DESCUENTO %", n("descuento_pct")), ("TOTAL", n("total_linea")), ("COSTO UNITARIO", n("costo_unitario")),
+        ("NOTA", lambda f: "Pedido cancelado: no suma" if f["numero_pedido"] in cancelados else "")],
         its, dinero=("PRECIO UNITARIO", "TOTAL", "COSTO UNITARIO"))
     clientes = {p["numero_pedido"]: p.get("cliente") for p in peds}
     hoja(wb.create_sheet(), "Cobros", [
         ("N° PEDIDO", "numero_pedido"), ("CLIENTE", lambda f: clientes.get(f["numero_pedido"])),
         ("FECHA", "fecha_pago"), ("FORMA DE PAGO", "forma_pago"),
-        ("BANCO / CAJA", "banco_caja"), ("MONTO", n("monto"))], pags, dinero=("MONTO",))
+        ("BANCO / CAJA", "banco_caja"), ("MONTO", n("monto")),
+        ("NOTA", lambda f: "Pedido cancelado: no suma" if f["numero_pedido"] in cancelados else "")],
+        pags, dinero=("MONTO",))
 
     # Resumen: cuánto entró por forma de pago y a dónde fue (sin los pedidos cancelados)
-    cancelados = {p["numero_pedido"] for p in peds
-                  if "cancelado" in (str(p.get("status") or "").lower(), str(p.get("estado_pedido") or "").lower())}
     tabla = {}
     for pg in pags:
         if pg["numero_pedido"] in cancelados:
@@ -2120,16 +2127,23 @@ def _vista_lista_pedidos(sb, user, ve_costos):
                + ("" if hay_filtro else " · usa la búsqueda o los filtros para encontrar uno en particular") + ".")
 
     import lista_acciones as la
+
+    def _canc(r):          # pedido cancelado: en la lista sus montos se ven en $0 (no suma; el detalle conserva todo)
+        return "cancelado" in (str(r.get("status") or "").lower(), str(r.get("estado_pedido") or "").lower())
+
+    def _monto(campo):
+        return lambda r: la.dinero(0 if _canc(r) else r.get(campo))
+
     columnas = [("N° PEDIDO", 0.8, lambda r: f"**{r['numero_pedido']}**"),
                 ("FECHA", 1.0, lambda r: _fecha_corta(r.get("fecha"))),
                 ("CLIENTE", 2.3, lambda r: r.get("cliente") or ""),
-                ("TOTAL", 1.1, lambda r: la.dinero(r.get("total"))),
-                ("SALDO", 1.0, lambda r: la.dinero(r.get("saldo"))),
+                ("TOTAL", 1.1, _monto("total")),
+                ("SALDO", 1.0, _monto("saldo")),
                 ("STATUS", 1.0, lambda r: r.get("status") or ""),
                 ("OBSERVACIONES", 1.6, lambda r: r.get("estado_pedido") or ""),
-                ("PAGO (CÓMO Y DÓNDE)", 1.9, lambda r: r.get("pago") or "")]
+                ("PAGO (CÓMO Y DÓNDE)", 1.9, lambda r: "—" if _canc(r) else (r.get("pago") or ""))]
     if ve_costos:
-        columnas.append(("COSTO", 1.0, lambda r: la.dinero(r.get("costo_total"))))
+        columnas.append(("COSTO", 1.0, _monto("costo_total")))
     la.lista([dict(r, _id=r["numero_pedido"]) for r in rows], columnas, "vp_lista",
              armar_pdf=lambda r: (pdf_de_pedido(sb, r["numero_pedido"]), f"pedido_{r['numero_pedido']}.pdf"),
              al_ver=lambda r: abrir_pedido(r["numero_pedido"]),
