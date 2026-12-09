@@ -602,12 +602,155 @@ def _tarjeta_foto(prefix, modelo_existente):
    return nueva
 
 
+# --- BORRADORES DE LA FICHA ---
+# Lo que se va escribiendo en «Alta manual» o en «Editar ficha» se guarda solo en Supabase (tabla borradores_ficha),
+# por usuario. Si la página se reinicia (Streamlit Cloud se reinicia con cada push o si se queda sin memoria) o la
+# ventana se cierra sin guardar, al volver a abrir la ficha aparece «Recuperar lo que estabas escribiendo».
+# Las fotos no se guardan en el borrador (hay que volver a subirlas). Si la tabla no existe, no hace nada.
+_BORR_TABLA = "borradores_ficha"
+_BORR_NADA = object()
+_BORR_EXCLUIR = ("_btn_", "_guardar", "_sug_consig_", "_uploader_foto", "_tot", "_cisi", "_cp_pct", "_cp_sin_iva",
+                 "_cp_util", "_cuv", "_iva_sh", "_pci", "_ps_iva", "_ptv", "_pvcp_iva", "_subtotal", "_total_cp",
+                 "_uvc", "_uvsi", "_sugerido")
+
+
+def _borr_usuario():
+   return str(st.session_state.get("login_usuario") or (st.session_state.get("user_info") or {}).get("nombre") or "")
+
+
+def _borr_form(modelo_existente):
+   return f"edit_{modelo_existente}" if modelo_existente is not None else "alta"
+
+
+def _borr_valor(v):
+   import datetime as _dt
+   if v is None or isinstance(v, (bool, int, float, str)):
+       return v
+   if isinstance(v, _dt.date):
+       return {"__fecha": v.isoformat()}
+   if isinstance(v, (list, tuple)) and all(isinstance(x, (bool, int, float, str)) for x in v):
+       return list(v)
+   return _BORR_NADA
+
+
+def _borr_capturar(prefix):
+   """Los valores de los campos de la ficha (sin botones, fotos ni campos calculados)."""
+   d = {}
+   for k, v in list(st.session_state.items()):
+       if not isinstance(k, str):
+           continue
+       if k.startswith(prefix + "_"):
+           suf = k[len(prefix):]
+           if any(x in suf for x in _BORR_EXCLUIR):
+               continue
+           val = _borr_valor(v)
+           if val is not _BORR_NADA:
+               d["c" + suf] = val
+       elif k.startswith("num_") and k.endswith("_" + prefix) and isinstance(v, int):
+           d["n" + k[: -len(prefix)]] = v              # cuántas compras / restauros / fletes… había
+   return d
+
+
+def _borr_leer(form):
+   try:
+       r = (supabase.table(_BORR_TABLA).select("datos,actualizado").eq("usuario", _borr_usuario())
+            .eq("formulario", form).limit(1).execute().data)
+       return r[0] if r else None
+   except Exception:
+       return None
+
+
+def _borr_guardar(form, datos):
+   try:
+       supabase.table(_BORR_TABLA).upsert({"usuario": _borr_usuario(), "formulario": form, "datos": datos,
+                                           "actualizado": time.strftime("%Y-%m-%dT%H:%M:%S%z")}).execute()
+   except Exception:
+       pass
+
+
+def _borr_borrar(form):
+   try:
+       supabase.table(_BORR_TABLA).delete().eq("usuario", _borr_usuario()).eq("formulario", form).execute()
+   except Exception:
+       pass
+
+
+def _borr_recuperar(prefix, datos):
+   """on_click de «Recuperar»: vuelve a poner en los campos lo que se había escrito."""
+   import datetime as _dt
+   ss = st.session_state
+   for k, v in (datos or {}).items():
+       if isinstance(v, dict) and "__fecha" in v:
+           try:
+               v = _dt.date.fromisoformat(v["__fecha"])
+           except ValueError:
+               continue
+       if k.startswith("c"):
+           ss[prefix + k[1:]] = v
+       elif k.startswith("n"):
+           ss[k[1:] + prefix] = v
+   ss[f"_borr_visto_{prefix}"] = True
+   ss[f"_borr_msg_{prefix}"] = "Se recuperó lo que estabas escribiendo. Revísalo y toca Guardar."
+
+
+def _borr_descartar(prefix, form):
+   _borr_borrar(form)
+   st.session_state[f"_borr_visto_{prefix}"] = True
+
+
+def _borr_aviso(prefix, form):
+   """Arriba de la ficha: si hay un borrador sin guardar, ofrece recuperarlo. Devuelve True si está pendiente."""
+   ss = st.session_state
+   msg = ss.pop(f"_borr_msg_{prefix}", None)
+   if msg:
+       st.success("📝 " + msg + " (Las fotos no se guardan en el borrador: si habías elegido una, súbela de nuevo.)")
+   if ss.get(f"_borr_visto_{prefix}"):
+       return False
+   b = _borr_leer(form)
+   if not b or not b.get("datos"):
+       ss[f"_borr_visto_{prefix}"] = True
+       return False
+   cuando = str(b.get("actualizado") or "")[:16].replace("T", " ")
+   try:                                                # hora de México
+       import datetime as _dt
+       _f = _dt.datetime.fromisoformat(str(b.get("actualizado")).replace("Z", "+00:00"))
+       cuando = (_f.astimezone(_dt.timezone(_dt.timedelta(hours=-6)))).strftime("%d/%m %H:%M")
+   except Exception:
+       pass
+   with st.container(border=True):
+       st.warning(f"📝 Tienes cambios **sin guardar** en esta ficha (del {cuando}). "
+                  "¿Quieres recuperarlos?")
+       c1, c2, _ = st.columns([1.2, 1, 2])
+       c1.button("Recuperar lo que estaba escribiendo", type="primary", key=f"_borr_rec_{prefix}",
+                 on_click=_borr_recuperar, args=(prefix, b["datos"]))
+       c2.button("Descartar", key=f"_borr_des_{prefix}", on_click=_borr_descartar, args=(prefix, form))
+   return True
+
+
+def _borr_autoguardar(prefix, form, pendiente):
+   """Al final de cada vuelta de la ficha: si algo cambió desde que se abrió, guarda el borrador."""
+   ss = st.session_state
+   actual = _borr_capturar(prefix)
+   firma = json.dumps(actual, sort_keys=True, default=str)
+   base_k = f"_borr_base_{prefix}"
+   if ss.pop(f"_borr_reset_{prefix}", False) or base_k not in ss:
+       ss[base_k] = firma                              # recién abierta o recién guardada: punto de partida
+       ss[f"_borr_ult_{prefix}"] = firma
+       return
+   if pendiente or firma == ss[base_k] or firma == ss.get(f"_borr_ult_{prefix}"):
+       return
+   _borr_guardar(form, actual)
+   ss[f"_borr_ult_{prefix}"] = firma
+
+
 @_fragmento
 def render_formulario_producto(datos_previos={}, modelo_existente=None):
    """Ficha (alta o edición): el formulario a la izquierda y la foto a la derecha, que acompaña el scroll.
    En pantallas angostas la foto queda arriba (CSS «ficha_foto_» al principio del archivo)."""
    version_alta = st.session_state.get("alta_version", 0)
    prefix = f"edit_{modelo_existente}" if modelo_existente is not None else f"nuevo_prod_{version_alta}"
+   _borr_f = _borr_form(modelo_existente)
+   _borr_pend = _borr_aviso(prefix, _borr_f)
    cuerpo, lado = st.columns([3.3, 1], gap="medium")
    with lado:
        with st.container(key=f"ficha_foto_{prefix}", border=True):
@@ -620,6 +763,7 @@ def render_formulario_producto(datos_previos={}, modelo_existente=None):
        _componentes.html(_SEGUIR_SCROLL_JS, height=0)     # mueve la tarjeta con el scroll
    with cuerpo:
        _formulario_producto(datos_previos, modelo_existente, nueva_foto, lado_guardar)
+   _borr_autoguardar(prefix, _borr_f, _borr_pend)
 
 
 def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lado_guardar=None):
@@ -1358,6 +1502,8 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
                                        f"({ex_consig}). ¿Ya corriste en Supabase el SQL de pendientes?")
                    if aviso_consig:
                        st.warning(aviso_consig)
+               _borr_borrar(_borr_form(modelo_existente))          # guardado: el borrador ya no hace falta
+               st.session_state[f"_borr_reset_{prefix}"] = True
                if is_edit:
                    st.success(f"¡Producto '{modelo}' actualizado correctamente!{info_foto}")
                    st.balloons()                           # 🎈 ficha guardada
@@ -1594,15 +1740,26 @@ def _boton_editar(mod_p, pdata, etiqueta, key, ayuda=None):
 # DIÁLOGO DE EDICIÓN EN MODAL
 # Al cerrarla (✕, clic afuera o ESC) la página se recarga: si se guardó algo, la tarjeta muestra lo nuevo;
 # si no, la recarga es corta porque la página sale de su memoria. (Streamlit viejo sin on_dismiss: no recarga.)
+# Que NO se cierre por un clic afuera o un ESC sin querer: solo con «Cerrar» (y lo escrito queda en el borrador).
 try:
-   _dialogo_ficha = st.dialog("Editar Producto Completo", width="large", on_dismiss="rerun")
+   _dialogo_ficha = st.dialog("Editar Producto Completo", width="large", dismissible=False)
+   _FICHA_CON_CERRAR = True
 except TypeError:
-   _dialogo_ficha = st.dialog("Editar Producto Completo", width="large")
+   _FICHA_CON_CERRAR = False
+   try:
+       _dialogo_ficha = st.dialog("Editar Producto Completo", width="large", on_dismiss="rerun")
+   except TypeError:
+       _dialogo_ficha = st.dialog("Editar Producto Completo", width="large")
 
 
 @_dialogo_ficha
 def modal_editar_completo(mod_p, pdata):
-   st.caption(f"Gestión y edición del modelo: **{mod_p}**")
+   _c_cap, _c_cerrar = st.columns([4, 1])
+   _c_cap.caption(f"Gestión y edición del modelo: **{mod_p}**")
+   if _FICHA_CON_CERRAR and _c_cerrar.button("✖ Cerrar", key=f"cerrar_ficha_{mod_p}", use_container_width=True,
+                                             help="Cierra la ficha. Si no guardaste, lo escrito queda como "
+                                                  "borrador y te lo ofrece al volver a abrirla."):
+       st.rerun()
   
    # Opción para eliminar
    with st.expander("Zona de Peligro: Eliminar Producto"):

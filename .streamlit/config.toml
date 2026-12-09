@@ -6,3 +6,8 @@ backgroundColor = "#272625"
 secondaryBackgroundColor = "#1E1D1C"
 textColor = "#F2EFE6"
 font = "serif"
+
+# Borradores de la ficha: al «Recuperar» se vuelven a poner los valores en los campos; sin esto Streamlit
+# muestra un aviso amarillo técnico la primera vez.
+[global]
+disableWidgetStateDuplicationWarning = true
