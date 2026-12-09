@@ -2614,8 +2614,64 @@ def tab_comisiones(sb, user):
             "subtotal_sin_iva": "SUBTOTAL (SIN IVA)", "comision_2": "COMISIÓN 2%",
             "parte": "LE TOCA (%)", "comision": "COMISIÓN ASIGNADA"})
         st.dataframe(det, use_container_width=True, hide_index=True)
-        descargar(st, "Descargar detalle (CSV)", det.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"comisiones_{anio}_{mes:02d}.csv", mime="text/csv")
+        descargar(st, "Descargar detalle (Excel)", _excel_comisiones(det, f"Comisiones {MESES[mes - 1]} {anio}"),
+                  file_name=f"comisiones_{anio}_{mes:02d}.xlsx",
+                  mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def _excel_comisiones(det, titulo):
+    """El detalle de comisiones en Excel (no CSV): los montos van como NÚMEROS con formato de pesos y las fechas
+    como fechas. Con CSV, Excel / Google Sheets en español leían «24.05» como el 24 de mayo y «1293.1» como texto."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Comisiones"
+    ws.append([titulo])
+    ws["A1"].font = Font(bold=True, size=13)
+    ws.append(list(det.columns))
+    for c in ws[2]:
+        c.font, c.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F1F1F")
+    dinero = {"SUBTOTAL (SIN IVA)", "COMISIÓN 2%", "COMISIÓN ASIGNADA"}
+    fechas = {"FECHA", "ENTREGADO"}
+    for fila in det.itertuples(index=False):
+        valores = []
+        for col, v in zip(det.columns, fila):
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                v = None
+            elif col in fechas:
+                v = _fecha_de(v)
+            elif col in dinero or col == "LE TOCA (%)":
+                v = float(_num(v))
+            elif hasattr(v, "item"):                       # números de pandas / numpy → número normal
+                v = v.item()
+            valores.append(v)
+        ws.append(valores)
+    for j, col in enumerate(det.columns, start=1):
+        letra = get_column_letter(j)
+        ws.column_dimensions[letra].width = max(12, min(40, len(str(col)) + 4))
+        formato = ('"$"#,##0.00' if col in dinero else "dd/mm/yyyy" if col in fechas
+                   else '0.##"%"' if col == "LE TOCA (%)" else None)
+        if formato:
+            for celda in ws[letra][2:]:
+                celda.number_format = formato
+    ultima = ws.max_row
+    ws.append([])
+    ws.append(["TOTAL"] + [None] * (len(det.columns) - 1))
+    if "COMISIÓN ASIGNADA" in det.columns and ultima > 2:
+        j = list(det.columns).index("COMISIÓN ASIGNADA") + 1
+        letra = get_column_letter(j)
+        celda = ws.cell(row=ws.max_row, column=j, value=f"=SUM({letra}3:{letra}{ultima})")
+        celda.number_format = '"$"#,##0.00'
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    ws.freeze_panes = "A3"
+    ws.auto_filter.ref = f"A2:{get_column_letter(len(det.columns))}{ultima}"
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
 
 
 # ----------------------------------------------------------------------
