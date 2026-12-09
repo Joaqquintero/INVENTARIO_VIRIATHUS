@@ -2550,6 +2550,46 @@ def tab_comisiones(sb, user):
     for c in ("subtotal_asignado", "comision"):
         df[c] = pd.to_numeric(df[c])
 
+    # Comisión: 2% del subtotal SIN IVA del pedido (total de productos ÷ 1.16, sin envío), repartido entre los
+    # vendedores que participaron (partes iguales o el % que eligieron). Se calcula aquí con los datos del pedido.
+    vends_ped, tot_ped = {}, {}
+    nums_det = sorted({int(n) for n in df["numero_pedido"]})
+    for i in range(0, len(nums_det), 200):
+        g = nums_det[i:i + 200]
+        try:
+            filas_v = (sb.table("pedido_vendedores").select("numero_pedido,vendedor,porcentaje")
+                       .in_("numero_pedido", g).execute().data or [])
+        except Exception:                                  # sin la columna porcentaje: partes iguales
+            filas_v = (sb.table("pedido_vendedores").select("numero_pedido,vendedor")
+                       .in_("numero_pedido", g).execute().data or [])
+        for r in filas_v:
+            vends_ped.setdefault(r["numero_pedido"], []).append(r)
+        for r in sb.table("pedidos").select("numero_pedido,total,envio").in_("numero_pedido", g).execute().data or []:
+            tot_ped[r["numero_pedido"]] = max(_num(r.get("total")) - _num(r.get("envio")), 0.0)
+
+    def _parte(n, vendedor):
+        vs = vends_ped.get(int(n), [])
+        if not vs:
+            return 1.0
+        if all(v.get("porcentaje") is not None for v in vs):
+            return sum(_num(v["porcentaje"]) for v in vs if v["vendedor"] == vendedor) / 100.0
+        return 1.0 / len(vs)
+
+    def _quienes(n):
+        vs = vends_ped.get(int(n), [])
+        if len(vs) > 1 and all(v.get("porcentaje") is not None for v in vs):
+            return " · ".join(f"{v['vendedor']} {_num(v['porcentaje']):g}%" for v in vs)
+        return ", ".join(v["vendedor"] for v in vs)
+
+    sin_iva = [round(tot_ped.get(int(n), 0.0) / IVA_FACTOR, 2) for n in df["numero_pedido"]]
+    partes = [_parte(n, v) for n, v in zip(df["numero_pedido"], df["vendedor"])]
+    df = df.assign(vendedores_pedido=[_quienes(n) for n in df["numero_pedido"]],
+                   subtotal_sin_iva=sin_iva,
+                   comision_2=[round(s * 0.02, 2) for s in sin_iva],
+                   parte=[round(p * 100, 2) for p in partes],
+                   subtotal_asignado=[round(s * p, 2) for s, p in zip(sin_iva, partes)],
+                   comision=[round(s * 0.02 * p, 2) for s, p in zip(sin_iva, partes)])
+
     resumen = (df.groupby("vendedor")
                .agg(pedidos=("numero_pedido", "count"),
                     ventas_subtotal=("subtotal_asignado", "sum"),
@@ -2557,18 +2597,22 @@ def tab_comisiones(sb, user):
                .reset_index().sort_values("comision_a_pagar", ascending=False))
     st.subheader(f"Comisión a pagar — {MESES[mes - 1]} {anio}")
     st.dataframe(resumen.rename(columns={
-        "vendedor": "VENDEDOR", "pedidos": "PEDIDOS", "ventas_subtotal": "VENTAS (SUBTOTAL)",
+        "vendedor": "VENDEDOR", "pedidos": "PEDIDOS", "ventas_subtotal": "VENTAS (SUBTOTAL SIN IVA, SU PARTE)",
         "comision_a_pagar": "COMISIÓN A PAGAR"}),
         use_container_width=True, hide_index=True)
     st.metric("TOTAL DE COMISIONES", f"${resumen['comision_a_pagar'].sum():,.2f}")
 
     with st.expander("Ver detalle por pedido"):
+        st.caption("Comisión = 2% del SUBTOTAL del pedido (total de los productos sin IVA: total ÷ 1.16, sin "
+                   "envío). Si participan varios vendedores, a cada uno le toca su parte (iguales o el % que "
+                   "eligieron): esa es la «COMISIÓN ASIGNADA», la que se paga.")
         det = df[["vendedor", "numero_pedido", "fecha"] + (["fecha_entregado"] if "fecha_entregado" in df else [])
-                 + ["cliente", "status", "n_vendedores", "subtotal_asignado", "comision"]].rename(columns={
+                 + ["cliente", "status", "vendedores_pedido", "subtotal_sin_iva", "comision_2", "parte",
+                    "comision"]].rename(columns={
             "vendedor": "VENDEDOR", "numero_pedido": "N° PEDIDO", "fecha": "FECHA", "fecha_entregado": "ENTREGADO",
-            "cliente": "CLIENTE",
-            "status": "STATUS", "n_vendedores": "N° VENDEDORES",
-            "subtotal_asignado": "SUBTOTAL ASIGNADO", "comision": "COMISIÓN"})
+            "cliente": "CLIENTE", "status": "STATUS", "vendedores_pedido": "VENDEDOR/ES",
+            "subtotal_sin_iva": "SUBTOTAL (SIN IVA)", "comision_2": "COMISIÓN 2%",
+            "parte": "LE TOCA (%)", "comision": "COMISIÓN ASIGNADA"})
         st.dataframe(det, use_container_width=True, hide_index=True)
         descargar(st, "Descargar detalle (CSV)", det.to_csv(index=False).encode("utf-8-sig"),
                            file_name=f"comisiones_{anio}_{mes:02d}.csv", mime="text/csv")
