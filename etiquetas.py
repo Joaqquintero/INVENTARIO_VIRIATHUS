@@ -330,37 +330,39 @@ def _precio_chico(p):
     return f"${p:,.0f}" if abs(p - round(p)) < 0.005 else f"${p:,.2f}"
 
 
-def generar_pdf_chicas(filas, largo_mm=20.0, copias=1, margen_mm=2.0, girar_180=False, fuente="Times-Bold"):
+def generar_pdf_chicas(filas, largo_mm=20.0, copias=1, margen_mm=2.0, girar_180=False, fuente="Times-Bold",
+                       tam_pct=100):
     """PDF con una página por etiqueta de 29 mm de ancho × `largo_mm` de largo, con dos renglones centrados:
-    «#modelo» y «$precio». El texto se agranda todo lo que entra. filas = [{"modelo","precio"}]."""
+    «#modelo» y «$precio». El texto se agranda hasta donde entra (a lo ancho y a lo alto, contando lo que baja el
+    «$» y la coma) y después se aplica `tam_pct` (100 = lo más grande que entra; 70 = un 30% más chico)."""
     from reportlab.pdfbase.pdfmetrics import stringWidth
     pw, ph = CHICA_ANCHO_MM * mm, float(largo_mm) * mm
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(pw, ph))
     c.setTitle("Etiquetas chicas")
     margen_x = max(0.0, float(margen_mm)) * mm
-    margen_y = min(max(0.0, float(margen_mm)) * mm, ph * 0.15)    # en el largo, el margen no se come la etiqueta
+    margen_y = min(max(0.0, float(margen_mm)) * mm, ph * 0.2)     # en el largo, el margen no se come la etiqueta
+    ALTO, BAJA, RENGLON = 0.70, 0.14, 1.05       # alto de los números, lo que baja «$ ,», distancia entre renglones
     for f in filas:
         lineas = [_modelo_chico(f["modelo"])]
         if float(f.get("precio") or 0) > 0:
             lineas.append(_precio_chico(f["precio"]))
         ancho_util, alto_util = pw - 2 * margen_x, ph - 2 * margen_y
-        interlineado = 1.12
-        tam = min(alto_util / (len(lineas) * interlineado) / 0.75,          # que entre a lo alto
-                  min(ancho_util / max(stringWidth(l, fuente, 1), 0.01) for l in lineas))   # y a lo ancho
-        tam = max(tam, 4.0)
-        alto_texto = tam * interlineado * len(lineas)
+        alto_por_pt = ALTO + RENGLON * (len(lineas) - 1) + BAJA          # alto del bloque por cada punto de letra
+        tam = min(alto_util / alto_por_pt,
+                  min(ancho_util / max(stringWidth(l, fuente, 1), 0.01) for l in lineas))
+        tam = max(tam * max(30, min(100, float(tam_pct))) / 100.0, 3.0)
+        alto_bloque = tam * alto_por_pt
         for _ in range(max(1, int(copias))):
             c.saveState()
             if girar_180:
                 c.translate(pw, ph)
                 c.rotate(180)
             c.setFont(fuente, tam)
-            # primera línea arriba; el bloque centrado a lo alto (0.75 ≈ altura de las mayúsculas/números)
-            y = (ph + alto_texto) / 2 - tam * 0.85
+            y = (ph + alto_bloque) / 2 - tam * ALTO          # línea base del primer renglón (bloque centrado)
             for linea in lineas:
                 c.drawCentredString(pw / 2, y, linea)
-                y -= tam * interlineado
+                y -= tam * RENGLON
             c.restoreState()
             c.showPage()
     c.save()
@@ -392,9 +394,11 @@ def render_etiqueta_chica(sb):
     st.caption("Solo el **número de modelo** y el **redondeo showroom**, en la cinta continua de **29 mm** "
                "(como la «Etiqueta chica» del P-touch Editor). Para piezas chicas donde no entra la etiqueta grande.")
     candidatos = _candidatos_ui("ec")
-    o1, o2, o3, o4 = st.columns(4)
+    o1, o0, o2, o3, o4 = st.columns([1.3, 1.3, 1, 1, 1])
     largo = o1.slider("Largo de la etiqueta (mm)", min_value=10, max_value=30, value=20, step=1, key="ec_largo",
                       help="El ancho es siempre 29 mm (el de la cinta). El largo va de 1 a 3 cm.")
+    tam_pct = o0.slider("Tamaño del texto (%)", min_value=40, max_value=100, value=85, step=5, key="ec_tam",
+                        help="100% = lo más grande que entra en la etiqueta. Si se corta al imprimir, bájalo.")
     copias = o2.number_input("Copias de cada una", min_value=1, max_value=20, value=1, step=1, key="ec_copias")
     margen = o3.number_input("Margen (mm)", min_value=0.0, max_value=6.0, value=3.0, step=0.5, key="ec_margen",
                              help="Lo que la impresora no imprime en los bordes. El texto se acomoda dentro del resto.")
@@ -440,7 +444,7 @@ def render_etiqueta_chica(sb):
             st.error(f"Son demasiadas etiquetas ({len(registros) * int(copias)}). El máximo por PDF es "
                      f"{LIMITE_ETIQUETAS}.")
             return
-        ss["ec_pdf"] = (generar_pdf_chicas(registros, largo, copias, margen, girar), len(registros) * int(copias))
+        ss["ec_pdf"] = (generar_pdf_chicas(registros, largo, copias, margen, girar, tam_pct=tam_pct), len(registros) * int(copias))
         quien = (ss.get("user_info") or {}).get("nombre") or (ss.get("user_info") or {}).get("role")
         aviso = registrar_etiquetados(sb, [r["modelo"] for r in registros], quien)
         ss["ec_aviso_en_tienda"] = aviso or f"{len(registros)} pieza(s) anotadas en «🏷 En tienda» (app del celular)."
@@ -452,8 +456,10 @@ def render_etiqueta_chica(sb):
             st.caption(ss["ec_aviso_en_tienda"])
         descargar(st, "Descargar PDF de etiquetas chicas", pdf, file_name="etiquetas_chicas.pdf",
                   mime="application/pdf", key="ec_desc")
-        st.caption(f"Al imprimir: Brother QL-800 con la **cinta continua de 29 mm**, papel «29 mm» con largo "
-                   f"{int(largo)} mm (o automático), tamaño real 100% (sin «ajustar a la página») y sin márgenes.")
+        st.caption(f"Al imprimir: Brother QL-800 con la **cinta continua de 29 mm** · Tamaño del papel: el de "
+                   f"**29 × {int(largo)} mm** que creaste en el driver (p. ej. «Chica {int(largo)} mm») · Escala "
+                   "**Predeterminada / 100%** (nunca «Ajustar») · sin márgenes. Si sale de 9 cm o enorme, la "
+                   "impresora está usando el papel 29 × 90: cambia el tamaño del papel.")
 
 
 def render_etiquetas(sb):
