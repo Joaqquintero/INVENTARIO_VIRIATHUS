@@ -311,7 +311,162 @@ def registrar_etiquetados(sb, modelos, usuario=None):
     return None
 
 
+# ----------------------------------------------------------------------
+# ETIQUETA CHICA: solo «#modelo» y «$precio» (redondeo showroom), en la cinta continua de 29 mm
+# (como la «Etiqueta chica» del P-touch Editor). Largo elegible de 10 a 30 mm.
+# ----------------------------------------------------------------------
+CHICA_ANCHO_MM = 29.0
+
+
+def _modelo_chico(m):
+    """«21787» → «#21,787» (con coma de miles); lo que no es un número entero queda tal cual: «#30534.1»."""
+    m = str(m).strip()
+    return f"#{int(m):,}" if m.isdigit() else f"#{m}"
+
+
+def _precio_chico(p):
+    """750 → «$750»; 1290.5 → «$1,290.50»."""
+    p = float(p or 0)
+    return f"${p:,.0f}" if abs(p - round(p)) < 0.005 else f"${p:,.2f}"
+
+
+def generar_pdf_chicas(filas, largo_mm=20.0, copias=1, margen_mm=2.0, girar_180=False, fuente="Times-Bold"):
+    """PDF con una página por etiqueta de 29 mm de ancho × `largo_mm` de largo, con dos renglones centrados:
+    «#modelo» y «$precio». El texto se agranda todo lo que entra. filas = [{"modelo","precio"}]."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    pw, ph = CHICA_ANCHO_MM * mm, float(largo_mm) * mm
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(pw, ph))
+    c.setTitle("Etiquetas chicas")
+    margen_x = max(0.0, float(margen_mm)) * mm
+    margen_y = min(max(0.0, float(margen_mm)) * mm, ph * 0.15)    # en el largo, el margen no se come la etiqueta
+    for f in filas:
+        lineas = [_modelo_chico(f["modelo"])]
+        if float(f.get("precio") or 0) > 0:
+            lineas.append(_precio_chico(f["precio"]))
+        ancho_util, alto_util = pw - 2 * margen_x, ph - 2 * margen_y
+        interlineado = 1.12
+        tam = min(alto_util / (len(lineas) * interlineado) / 0.75,          # que entre a lo alto
+                  min(ancho_util / max(stringWidth(l, fuente, 1), 0.01) for l in lineas))   # y a lo ancho
+        tam = max(tam, 4.0)
+        alto_texto = tam * interlineado * len(lineas)
+        for _ in range(max(1, int(copias))):
+            c.saveState()
+            if girar_180:
+                c.translate(pw, ph)
+                c.rotate(180)
+            c.setFont(fuente, tam)
+            # primera línea arriba; el bloque centrado a lo alto (0.75 ≈ altura de las mayúsculas/números)
+            y = (ph + alto_texto) / 2 - tam * 0.85
+            for linea in lineas:
+                c.drawCentredString(pw / 2, y, linea)
+                y -= tam * interlineado
+            c.restoreState()
+            c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def _candidatos_ui(pre):
+    """Los mismos tres modos para elegir modelos (uno, rango o lista). Devuelve la lista de candidatos."""
+    modo = st.radio("¿Qué etiquetas?", ["Un modelo", "Rango de modelos", "Lista de modelos"], horizontal=True,
+                    key=f"{pre}_modo")
+    if modo == "Un modelo":
+        m = st.text_input("Modelo", key=f"{pre}_uno").strip()
+        return [m] if m else []
+    if modo == "Rango de modelos":
+        r1, r2 = st.columns(2)
+        d = r1.text_input("Desde", key=f"{pre}_desde").strip()
+        h = r2.text_input("Hasta", key=f"{pre}_hasta").strip()
+        if d.isdigit() and h.isdigit():
+            if int(h) - int(d) + 1 > LIMITE_ETIQUETAS * 4:
+                st.warning("El rango es demasiado grande. Usa rangos más chicos.")
+            elif int(h) >= int(d):
+                return [str(n) for n in range(int(d), int(h) + 1)]
+        return []
+    txt = st.text_area("Modelos (separados por coma, espacio o salto de línea)", key=f"{pre}_lista", height=90)
+    return [t for t in re.split(r"[,\s;]+", txt.strip()) if t]
+
+
+def render_etiqueta_chica(sb):
+    st.caption("Solo el **número de modelo** y el **redondeo showroom**, en la cinta continua de **29 mm** "
+               "(como la «Etiqueta chica» del P-touch Editor). Para piezas chicas donde no entra la etiqueta grande.")
+    candidatos = _candidatos_ui("ec")
+    o1, o2, o3, o4 = st.columns(4)
+    largo = o1.slider("Largo de la etiqueta (mm)", min_value=10, max_value=30, value=20, step=1, key="ec_largo",
+                      help="El ancho es siempre 29 mm (el de la cinta). El largo va de 1 a 3 cm.")
+    copias = o2.number_input("Copias de cada una", min_value=1, max_value=20, value=1, step=1, key="ec_copias")
+    margen = o3.number_input("Margen (mm)", min_value=0.0, max_value=6.0, value=3.0, step=0.5, key="ec_margen",
+                             help="Lo que la impresora no imprime en los bordes. El texto se acomoda dentro del resto.")
+    girar = o4.checkbox("Girar 180° (si sale al revés)", value=False, key="ec_girar")
+    ss = st.session_state
+
+    if st.button("1 · Preparar etiquetas chicas", type="primary", key="ec_preparar", disabled=not candidatos):
+        candidatos = list(dict.fromkeys(candidatos))
+        try:
+            hallados = _buscar_en_inventario(sb, candidatos)
+        except Exception as ex:
+            st.error(f"No se pudo consultar el inventario: {ex}")
+            return
+        faltan = [m for m in candidatos if m not in hallados]
+        ss["ec_filas"] = [{"modelo": m, "precio": float(hallados[m]["precio"] or 0)}
+                          for m in candidatos if m in hallados]
+        ss["ec_avisos"] = ([f"{len(faltan)} modelo(s) no existen en el inventario y se omitieron: "
+                            + ", ".join(faltan[:30]) + ("…" if len(faltan) > 30 else "")] if faltan else [])
+        ss["ec_ver"] = ss.get("ec_ver", 0) + 1
+        ss.pop("ec_pdf", None)
+
+    for a in ss.get("ec_avisos", []):
+        st.info(a)
+    filas = ss.get("ec_filas") or []
+    if not filas:
+        return
+    import pandas as pd
+    st.markdown(f"**2 · Revisa las {len(filas)} etiqueta(s)** — puedes corregir el precio; el inventario no cambia.")
+    editado = st.data_editor(
+        pd.DataFrame(filas), hide_index=True, use_container_width=True, num_rows="fixed",
+        key=f"ec_tabla_{ss.get('ec_ver', 0)}", disabled=["modelo"],
+        column_config={"modelo": st.column_config.TextColumn("MODELO"),
+                       "precio": st.column_config.NumberColumn("REDONDEO SHOWROOM", min_value=0.0,
+                                                               format="$%.2f")})
+    registros = [{"modelo": r["modelo"], "precio": 0.0 if pd.isna(r.get("precio")) else float(r.get("precio") or 0)}
+                 for r in editado.to_dict("records")]
+    sin_precio = [r["modelo"] for r in registros if not r["precio"]]
+    if sin_precio:
+        st.caption("Sin precio (sale solo el número de modelo): " + ", ".join(sin_precio[:20]))
+
+    if st.button("3 · Generar PDF de etiquetas chicas", type="primary", key="ec_generar"):
+        if len(registros) * int(copias) > LIMITE_ETIQUETAS:
+            st.error(f"Son demasiadas etiquetas ({len(registros) * int(copias)}). El máximo por PDF es "
+                     f"{LIMITE_ETIQUETAS}.")
+            return
+        ss["ec_pdf"] = (generar_pdf_chicas(registros, largo, copias, margen, girar), len(registros) * int(copias))
+        quien = (ss.get("user_info") or {}).get("nombre") or (ss.get("user_info") or {}).get("role")
+        aviso = registrar_etiquetados(sb, [r["modelo"] for r in registros], quien)
+        ss["ec_aviso_en_tienda"] = aviso or f"{len(registros)} pieza(s) anotadas en «🏷 En tienda» (app del celular)."
+
+    if ss.get("ec_pdf"):
+        pdf, n = ss["ec_pdf"]
+        st.success(f"Listo: {n} etiqueta(s) chica(s) de 29 × {int(largo)} mm.")
+        if ss.get("ec_aviso_en_tienda"):
+            st.caption(ss["ec_aviso_en_tienda"])
+        descargar(st, "Descargar PDF de etiquetas chicas", pdf, file_name="etiquetas_chicas.pdf",
+                  mime="application/pdf", key="ec_desc")
+        st.caption(f"Al imprimir: Brother QL-800 con la **cinta continua de 29 mm**, papel «29 mm» con largo "
+                   f"{int(largo)} mm (o automático), tamaño real 100% (sin «ajustar a la página») y sin márgenes.")
+
+
 def render_etiquetas(sb):
+    tipo = st.radio("Tipo de etiqueta", ["Etiqueta con código de barras", "ETIQUETA CHICA (modelo y precio)"],
+                    horizontal=True, key="et_tipo")
+    if tipo.startswith("ETIQUETA CHICA"):
+        st.subheader("Etiqueta chica")
+        render_etiqueta_chica(sb)
+        return
+    _render_etiquetas_barras(sb)
+
+
+def _render_etiquetas_barras(sb):
     st.subheader("Etiquetas con código de barras",
                  help="Genera un PDF con el código de barras (Code 128) del modelo y el número escrito debajo, "
                       "del tamaño exacto del rollo de la Brother QL-800. Solo se hacen etiquetas de modelos que "
