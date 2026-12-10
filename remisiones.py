@@ -1281,15 +1281,20 @@ def _pagos(sb, rem, items, pagos, q_v, q_c, k):
                                  placeholder="Elegir…")
             banco = c3.selectbox("BANCO / CAJA", catalogo(sb, "banco_caja"), index=None, key=k("pg_banco"),
                                  placeholder="Elegir…")
-            fecha = c4.date_input("FECHA", value=_hoy(), key=k("pg_fecha"), format="DD/MM/YYYY")
+            fecha = c4.date_input("FECHA DE PAGO", value=_hoy(), key=k("pg_fecha"), format="DD/MM/YYYY",
+                                  help="Viene con la fecha de hoy; cámbiala si el cliente pagó otro día.")
             if monto > 0 and r["debe"] > 0.005 and monto > r["debe"] + 0.005:
                 st.caption(f"Cubre lo que debe y le quedan **${monto - r['debe']:,.2f} a favor**.")
             if st.button("Registrar pago", key=k("pg_ok")):
-                quien = codigos.confirmar(sb, q_v, q_c)
+                quien = None
+                if not fecha:
+                    st.error("Falta la FECHA DE PAGO. Sin fecha no se puede registrar el pago.")
+                else:
+                    quien = codigos.confirmar(sb, q_v, q_c)
                 if quien:
                     try:
                         registrar_pago(sb, rem, monto, forma, banco, fecha, quien)
-                        for x in ("pg_monto", "pg_forma", "pg_banco"):
+                        for x in ("pg_monto", "pg_forma", "pg_banco", "pg_fecha"):
                             ss.pop(k(x), None)
                         nuevo = round(r["debe"] - monto, 2)
                         ss["rm_msgs"] = [("ok", f"Pago de ${monto:,.2f} registrado (ya cuenta en Caudal). "

@@ -480,6 +480,12 @@ def reactivar_modelos(sb, numero):
     return avisos
 
 
+def _hoy_mx():
+    """Hoy en México (el servidor de Streamlit está en UTC: de noche ya sería «mañana»)."""
+    from cotizaciones import hoy_mx
+    return hoy_mx()
+
+
 def editar_pagos(sb, ped, filas, usuario=""):
     """Corrige los cobros ya registrados de un pedido: forma de pago, banco / caja, monto y fecha.
     filas = [{"id", "forma_pago", "banco_caja", "monto", "fecha_pago"}]. Recalcula lo cobrado (anticipo).
@@ -501,6 +507,8 @@ def editar_pagos(sb, ped, filas, usuario=""):
             raise ValueError("Cada cobro necesita un monto mayor que 0.")
         fecha = f.get("fecha_pago")
         fecha = fecha.isoformat() if hasattr(fecha, "isoformat") else (_nn(str(fecha or "")) or None)
+        if not fecha:
+            raise ValueError("Cada cobro necesita su FECHA DE PAGO.")
         datos = {"forma_pago": forma, "banco_caja": _nn(str(f.get("banco_caja") or "")), "monto": monto,
                  "fecha_pago": fecha[:10] if fecha else None}
         antes = {"forma_pago": p.get("forma_pago") or None, "banco_caja": p.get("banco_caja") or None,
@@ -1212,7 +1220,8 @@ def _editar_pagos_ui(sb, ped, pagos, sel):
                            "forma_pago": st.column_config.SelectboxColumn("FORMA DE PAGO", options=formas, required=True),
                            "banco_caja": st.column_config.SelectboxColumn("BANCO / CAJA", options=bancos),
                            "monto": st.column_config.NumberColumn("MONTO", min_value=0.0, format="$%.2f"),
-                           "fecha_pago": st.column_config.DateColumn("FECHA DE PAGO", format="DD/MM/YYYY")})
+                           "fecha_pago": st.column_config.DateColumn("FECHA DE PAGO *", format="DD/MM/YYYY",
+                                                                     required=True)})
         q_v, q_c = codigos.pedir_identidad(sb, f"vp_pg_id_{sel}")
         if st.button("Guardar pagos", type="primary", key=f"vp_pg_ok_{sel}") \
                 and (quien := codigos.confirmar(sb, q_v, q_c)):
@@ -1569,7 +1578,7 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
                              index=None, key=k(f"banco_{i}"), placeholder="Elegir…")
         monto = p3.number_input("MONTO ($)" if i == 0 else f"MONTO #{i + 1}", min_value=0.0, step=100.0,
                                 format="%.2f", key=k(f"monto_{i}"))
-        fpago = p4.date_input("FECHA DE PAGO" if i == 0 else f"FECHA PAGO #{i + 1}", value=None,
+        fpago = p4.date_input("FECHA DE PAGO" if i == 0 else f"FECHA PAGO #{i + 1}", value=_hoy_mx(),
                               key=k(f"fpago_{i}"), format="DD/MM/YYYY")
         if forma:
             pagos.append({"forma_pago": forma, "banco_caja": banco, "monto": float(monto),
@@ -1671,6 +1680,14 @@ def tab_nuevo_pedido(sb, user, desde_cot=False):
             pagos[0]["monto"] = float(calc["total"])          # pagado sin monto: se cobró el total
         pagos_validos = [p for p in pagos if p["monto"] > 0]
         cobrado = round(sum(p["monto"] for p in pagos_validos), 2)
+        # Todo cobro lleva su FECHA DE PAGO (obligatoria); un pedido «Pagado» lleva su cobro
+        sin_fecha = [i + 1 for i, p in enumerate(pagos) if p["monto"] > 0 and not p["fecha_pago"]]
+        if sin_fecha:
+            errores.append("Falta la FECHA DE PAGO" + (" del pago #" + ", #".join(map(str, sin_fecha))
+                                                      if len(pagos) > 1 else "")
+                           + ". Sin fecha no se puede registrar el cobro.")
+        if pagado and not cancelado and calc["total"] > 0 and not pagos_validos:
+            errores.append("El pedido está como pagado: agrega el pago (forma de pago, banco / caja y fecha).")
         if cobrado > calc["total"] + 0.01:
             errores.append("La suma de los pagos es mayor que el total.")
         elif not pagado and not cancelado and calc["total"] > 0 and cobrado >= calc["total"] - 0.01:
@@ -2286,16 +2303,28 @@ def _detalle_pedido(sb, user, sel, ped, ve_costos, puede_cancelar):
                                              key=f"vp_e_banco_{sel}", placeholder="Elegir…")
                         monto = c3.number_input("MONTO ($)", min_value=0.0, value=float(saldo_real), step=100.0,
                                                 format="%.2f", key=f"vp_e_monto_{sel}")
-                        fpago = c4.date_input("FECHA DE PAGO", value=dt.date.today(),
-                                              key=f"vp_e_fecha_{sel}", format="DD/MM/YYYY")
+                        fpago = c4.date_input("FECHA DE PAGO", value=_hoy_mx(),
+                                              key=f"vp_e_fecha_{sel}", format="DD/MM/YYYY",
+                                              help="Viene con la fecha de hoy; cámbiala si el cliente pagó otro día.")
                         pago = {"forma_pago": forma, "banco_caja": banco, "monto": float(monto),
                                 "fecha_pago": _fecha_iso(fpago)}
                     elif pasa_a_pagado:
-                        st.caption("Sin registrar el cobro: el saldo se pondrá en 0, pero no quedará el pago anotado.")
+                        st.caption("Para pasarlo a «Pagado» hay que registrar el cobro del saldo (con su fecha).")
+
+                def _cobro_ok():
+                    """Nada de pagos sin fecha: el cobro necesita su fecha, y «Pagado» con saldo necesita el cobro."""
+                    if pago is not None and not pago.get("fecha_pago"):
+                        st.error("Falta la FECHA DE PAGO del cobro. Sin fecha no se puede registrar.")
+                        return False
+                    if nuevo_status == "Pagado" and saldo_real > 0.01 and pago is None:
+                        st.error("Para pasarlo a «Pagado» registra el cobro del saldo: forma de pago, banco / caja, "
+                                 "monto y fecha.")
+                        return False
+                    return True
 
                 q_v, q_c = codigos.pedir_identidad(sb, f"vp_e_{sel}")
                 if st.button("Guardar cambios", type="primary", key=f"vp_e_guardar_{sel}") \
-                        and (quien := codigos.confirmar(sb, q_v, q_c)):
+                        and _cobro_ok() and (quien := codigos.confirmar(sb, q_v, q_c)):
                     try:
                         mensaje, avisos = actualizar_pedido(sb, ped, nuevo_estado, nuevo_status, notas,
                                                             pago=pago, puede_cancelar=puede_cancelar)
