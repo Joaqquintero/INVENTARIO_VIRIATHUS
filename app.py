@@ -602,6 +602,45 @@ def _tarjeta_foto(prefix, modelo_existente):
    return nueva
 
 
+# --- SUGERENCIAS DE PROVEEDORES ---
+# Al escribir el proveedor de una compra, restauro, flete… aparecen abajo los nombres que ya se usaron antes y
+# coinciden («luis» → «Luis Espinoza»). Tocar uno lo pone tal cual: así no queda el mismo proveedor escrito de dos
+# formas. Los nombres salen de la vista v_proveedores (SQL en proveedores.sql); si no existe, no se sugiere nada.
+@_guardar_en_memoria(ttl=600)
+def _proveedores_mem(_sb):
+   """{tipo: [nombres, el más usado primero]} sin repetir (mismo nombre con/sin acentos o mayúsculas = uno)."""
+   import pendientes as _pend
+   filas = _sb.table("v_proveedores").select("tipo,nombre,veces").limit(20000).execute().data or []
+   por_tipo = {}
+   for f in sorted(filas, key=lambda f: -int(f.get("veces") or 0)):
+       nombre = " ".join(str(f.get("nombre") or "").split())
+       if nombre:
+           por_tipo.setdefault(f.get("tipo") or "", {}).setdefault(_pend.clave_nombre(nombre), nombre)
+   return {t: list(d.values()) for t, d in por_tipo.items()}
+
+
+def _sug_proveedor(col, tipo, k_widget, texto):
+   """Debajo del campo de proveedor: los nombres ya usados que coinciden con lo escrito (primero los de ese tipo)."""
+   texto = str(texto or "").strip()
+   if len(texto) < 3:
+       return
+   try:
+       import pendientes as _pend
+       todos = _proveedores_mem(supabase)
+       nombres = list(dict.fromkeys(todos.get(tipo, []) + [n for t, ns in todos.items() if t != tipo for n in ns]))
+       sug = [n for n in _pend.sugerir(nombres, texto, max_res=4) if n != texto]
+   except Exception:
+       return
+   if not sug:
+       return
+
+   def _poner(k, n):
+       st.session_state[k] = n
+   col.caption("¿Es alguno de estos? Tócalo para usar el mismo nombre:")
+   for i, n in enumerate(sug):
+       col.button(n, key=f"{k_widget}_sug_{i}", on_click=_poner, args=(k_widget, n))
+
+
 # --- BORRADORES DE LA FICHA ---
 # Lo que se va escribiendo en «Alta manual» o en «Editar ficha» se guarda solo en Supabase (tabla borradores_ficha),
 # por usuario. Si la página se reinicia (Streamlit Cloud se reinicia con cada push o si se queda sin memoria) o la
@@ -609,7 +648,7 @@ def _tarjeta_foto(prefix, modelo_existente):
 # Las fotos no se guardan en el borrador (hay que volver a subirlas). Si la tabla no existe, no hace nada.
 _BORR_TABLA = "borradores_ficha"
 _BORR_NADA = object()
-_BORR_EXCLUIR = ("_btn_", "_guardar", "_sug_consig_", "_uploader_foto", "_tot", "_cisi", "_cp_pct", "_cp_sin_iva",
+_BORR_EXCLUIR = ("_btn_", "_guardar", "_sug_", "_uploader_foto", "_tot", "_cisi", "_cp_pct", "_cp_sin_iva",
                  "_cp_util", "_cuv", "_iva_sh", "_pci", "_ps_iva", "_ptv", "_pvcp_iva", "_subtotal", "_total_cp",
                  "_uvc", "_uvsi", "_sugerido")
 
@@ -1039,6 +1078,7 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
        st.markdown(f"**Compra #{n}**")
        k1, k2, k3 = st.columns(3)
        c_prov = k1.text_input(f"PROVEEDOR DE COMPRA #{n}", value=str(d_c.get("prov", "") or ""), key=f"{prefix}_provcompra_{i_c}")
+       _sug_proveedor(k1, "compra", f"{prefix}_provcompra_{i_c}", c_prov)
        c_fp = k2.selectbox(f"FORMA DE PAGO A COMPRA #{n}", pago_opts, index=_idx(pago_opts, d_c.get("fp")), key=f"{prefix}_fp_compra_{i_c}")
        c_qp = k3.selectbox(f"QUIÉN PAGÓ (COMPRA) #{n}", pago_quien_opts, index=_idx(pago_quien_opts, d_c.get("qp")), key=f"{prefix}_qp_compra_{i_c}")
        if i_c == 0:       # UNIDADES COMPRADAS (reabasto) junto al costo de la primera compra
@@ -1143,6 +1183,7 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
        st.markdown(f"**Restaurador #{n}**")
        cr1, cr2, cr3 = st.columns(3)
        p_rest = cr1.text_input(f"PROVEEDOR DE RESTAURO #{n}", value=str(d_r.get("prov", "") or ""), key=f"{prefix}_pr_{idx_r}")
+       _sug_proveedor(cr1, "restauro", f"{prefix}_pr_{idx_r}", p_rest)
        fp_rest = cr2.selectbox(f"FORMA DE PAGO RESTAURO #{n}", pago_opts, index=_idx(pago_opts, d_r.get("fp")), key=f"{prefix}_fpr_{idx_r}")
        qp_rest = cr3.selectbox(f"QUIÉN PAGÓ (RESTAURO) #{n}", pago_quien_opts, index=_idx(pago_quien_opts, d_r.get("qp")), key=f"{prefix}_qpr_{idx_r}")
        cr4, cr5, cr6 = st.columns(3)
@@ -1174,6 +1215,7 @@ def _formulario_producto(datos_previos, modelo_existente, nueva_foto_manual, lad
            st.markdown(f"**{nombre} #{n}**")
            g1, g2, g3 = st.columns(3)
            prov = g1.text_input(f"PROVEEDOR {nombre.upper()} #{n}", value=str(d_b.get("prov", "") or ""), key=f"{prefix}_{corto}_prov_{i}")
+           _sug_proveedor(g1, {"fin": "financiero", "otros": "otro"}.get(corto, corto), f"{prefix}_{corto}_prov_{i}", prov)
            fp = g2.selectbox(f"FORMA DE PAGO {nombre.upper()} #{n}", pago_opts, index=_idx(pago_opts, d_b.get("fp")), key=f"{prefix}_{corto}_fp_{i}")
            qp = g3.selectbox(f"QUIÉN PAGÓ ({nombre.upper()}) #{n}", pago_quien_opts, index=_idx(pago_quien_opts, d_b.get("qp")), key=f"{prefix}_{corto}_qp_{i}")
            g4, g5, g6 = st.columns(3)
