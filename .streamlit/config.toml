@@ -11,3 +11,8 @@ font = "serif"
 # muestra un aviso amarillo técnico la primera vez.
 [global]
 disableWidgetStateDuplicationWarning = true
+
+# Solo errores en el log: los avisos repetidos («use_container_width…») se escribían 30-90 veces por clic
+# y hacían más lenta cada vuelta de la página.
+[logger]
+level = "error"

@@ -54,6 +54,7 @@ class TareaPeriodica:
             import bitacora
             nombre = bitacora.TAREAS.get(getattr(self.funcion, "__module__", ""), getattr(self.funcion, "__name__", "tarea"))
             antes = bitacora.rss_mb()
+            reloj = bitacora.reloj()
         except Exception:
             bitacora = None
         try:
@@ -64,7 +65,7 @@ class TareaPeriodica:
             self._resultado = res
             self._corriendo = False
         if bitacora is not None:
-            bitacora.anotar(nombre, antes, bitacora.rss_mb())
+            bitacora.anotar(nombre, antes, bitacora.rss_mb(), *reloj.resultado())
         liberar_memoria()
 
     def obtener(self, *args):

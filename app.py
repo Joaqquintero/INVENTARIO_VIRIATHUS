@@ -2,6 +2,7 @@ import streamlit as st
 # --- Bitácora de memoria: lo que pasa ENTRE clics (Streamlit, fuera de este código) y en cada parte de la página ---
 import bitacora as _bita
 _bita_ini = _bita.rss_mb()
+_bita_reloj = _bita.reloj()                # cuánto tarda el encabezado (y cuánto esperando a Supabase)
 _bita_prev = st.session_state.get("_bita_fin_run")
 st.session_state["_bita_fin_run"] = None
 if _bita_prev is not None and _bita_ini is not None:
@@ -606,9 +607,9 @@ def _tarjeta_foto(prefix, modelo_existente):
 # Al escribir el proveedor de una compra, restauro, flete… aparecen abajo los nombres que ya se usaron antes y
 # coinciden («luis» → «Luis Espinoza»). Tocar uno lo pone tal cual: así no queda el mismo proveedor escrito de dos
 # formas. Los nombres salen de la vista v_proveedores (SQL en proveedores.sql); si no existe, no se sugiere nada.
-@_guardar_en_memoria(ttl=600)
-def _proveedores_mem(_sb):
-   """{tipo: [nombres, el más usado primero]} sin repetir (mismo nombre con/sin acentos o mayúsculas = uno)."""
+def _cargar_proveedores(_sb):
+   """{tipo: [nombres, el más usado primero]} sin repetir (mismo nombre con/sin acentos o mayúsculas = uno).
+   Corre en segundo plano: la vista recorre todas las fichas y puede tardar varios segundos."""
    import pendientes as _pend
    filas = _sb.table("v_proveedores").select("tipo,nombre,veces").limit(20000).execute().data or []
    por_tipo = {}
@@ -616,7 +617,23 @@ def _proveedores_mem(_sb):
        nombre = " ".join(str(f.get("nombre") or "").split())
        if nombre:
            por_tipo.setdefault(f.get("tipo") or "", {}).setdefault(_pend.clave_nombre(nombre), nombre)
-   return {t: list(d.values()) for t, d in por_tipo.items()}
+   return {"ok": True, "datos": {t: list(d.values()) for t, d in por_tipo.items()},
+           "hora": time.strftime("%H:%M")}
+
+
+@st.cache_resource(show_spinner=False)
+def _tarea_proveedores():
+   """Una sola revisión para todas las sesiones, cada 15 min y en segundo plano: nadie espera a la vista."""
+   from segundo_plano import TareaPeriodica
+   return TareaPeriodica(_cargar_proveedores, 900)
+
+
+def _proveedores_mem(_sb):
+   """Lo último que se cargó, al instante. Mientras carga la primera vez (o si la vista falla): sin sugerencias."""
+   try:
+       return _tarea_proveedores().obtener(_sb).get("datos") or {}
+   except Exception:
+       return {}
 
 
 def _sug_proveedor(col, tipo, k_widget, texto):
@@ -699,19 +716,44 @@ def _borr_leer(form):
        return None
 
 
-def _borr_guardar(form, datos):
+def _borr_escribir(fila):
    try:
-       supabase.table(_BORR_TABLA).upsert({"usuario": _borr_usuario(), "formulario": form, "datos": datos,
-                                           "actualizado": time.strftime("%Y-%m-%dT%H:%M:%S%z")}).execute()
+       supabase.table(_BORR_TABLA).upsert(fila).execute()
+   except Exception:
+       pass
+
+
+# Un solo ayudante en segundo plano para los borradores: la ficha no espera a Supabase en cada cambio,
+# y como es uno solo, los borradores se escriben en orden (el último siempre gana).
+@st.cache_resource(show_spinner=False)
+def _borr_ayudante():
+   from concurrent.futures import ThreadPoolExecutor
+   return ThreadPoolExecutor(max_workers=1, thread_name_prefix="borrador")
+
+
+def _borr_guardar(form, datos):
+   fila = {"usuario": _borr_usuario(), "formulario": form, "datos": datos,
+           "actualizado": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+   try:
+       _borr_ayudante().submit(_borr_escribir, fila)
+   except Exception:
+       _borr_escribir(fila)                            # si no se puede en segundo plano, como antes
+
+
+def _borr_quitar(usuario, form):
+   try:
+       supabase.table(_BORR_TABLA).delete().eq("usuario", usuario).eq("formulario", form).execute()
    except Exception:
        pass
 
 
 def _borr_borrar(form):
+   # Por el mismo ayudante: así nunca se adelanta a un borrador que todavía se está guardando
+   usuario = _borr_usuario()
    try:
-       supabase.table(_BORR_TABLA).delete().eq("usuario", _borr_usuario()).eq("formulario", form).execute()
+       _borr_ayudante().submit(_borr_quitar, usuario, form)
    except Exception:
-       pass
+       _borr_quitar(usuario, form)
 
 
 def _borr_recuperar(prefix, datos):
@@ -1719,7 +1761,7 @@ if puede(user, "consignaciones"):
        _pendientes.render_aviso(supabase, user)
    except Exception:
        pass
-_bita.anotar("Encabezado y barra lateral (en cada clic)", _bita_ini, _bita.rss_mb())
+_bita.anotar("Encabezado y barra lateral (en cada clic)", _bita_ini, _bita.rss_mb(), *_bita_reloj.resultado())
 # Las pestañas que el rol no puede usar ni se muestran (ver permisos.py)
 _nombres_tabs = ["Consultar / Buscar"]
 if puede(user, "alta_manual"):
